@@ -42,6 +42,7 @@ func Spawn(name, exe string, args []string, logPath string) (*Child, error) {
 	// session config/logs instead of the process CWD (root "/" under systemd
 	// on Linux, System32 for a Windows service).
 	cmd.Dir = filepath.Dir(logPath)
+	cmd.SysProcAttr = platformSysProcAttr()
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 
@@ -79,10 +80,9 @@ func (c *Child) Pid() int {
 	return c.cmd.Process.Pid
 }
 
-// Stop tries a graceful shutdown (os.Interrupt on Unix; on Windows the
-// caller is expected to wrap with platform-specific signaling — for
-// now we send Process.Kill if not exited within `grace`). Returns nil
-// if the child is already exited or exits within `grace`.
+// Stop tries a graceful shutdown (os.Interrupt on Unix, CTRL_BREAK_EVENT
+// on Windows) and kills the child if it is still alive after `grace`.
+// Returns nil if the child is already exited or exits within `grace`.
 func (c *Child) Stop(grace time.Duration) error {
 	if c == nil {
 		return nil
@@ -94,12 +94,10 @@ func (c *Child) Stop(grace time.Duration) error {
 	}
 	c.mu.Unlock()
 
-	// Best-effort graceful shutdown via os.Interrupt. It works on Unix,
-	// but on Windows Process.Signal(os.Interrupt) is unsupported: it
-	// returns an error and leaves the process running. Waiting the full
-	// `grace` before Kill would then add that delay to every teardown for
-	// no benefit, so when the graceful signal isn't delivered, kill now.
-	if err := c.cmd.Process.Signal(os.Interrupt); err != nil {
+	// Best-effort graceful shutdown. If the platform signal cannot be
+	// delivered (e.g. helper service without a console), kill immediately
+	// rather than burning the whole grace window for no benefit.
+	if err := signalStop(c.cmd.Process); err != nil {
 		_ = c.cmd.Process.Kill()
 		<-c.exitDone
 		return nil

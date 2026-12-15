@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,6 +34,22 @@ func TestSpawnAndStop(t *testing.T) {
 	// Log file should exist (may be empty or contain stderr).
 	_, err = os.Stat(logPath)
 	require.NoError(t, err)
+}
+
+func TestStopWaitsForGracefulExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("CTRL_BREAK trap needs a real console")
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "graceful")
+	logPath := filepath.Join(dir, "child.log")
+	script := fmt.Sprintf("trap 'echo ok > %q; kill $child 2>/dev/null; exit 0' INT\nsleep 60 &\nchild=$!\nwait $child\n", marker)
+	c, err := Spawn("trap", "/bin/sh", []string{"-c", script}, logPath)
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, c.Stop(2*time.Second))
+	_, err = os.Stat(marker)
+	require.NoError(t, err, "child should run its SIGINT trap before exiting")
 }
 
 func TestStopOnExitedProcessIsNoop(t *testing.T) {
