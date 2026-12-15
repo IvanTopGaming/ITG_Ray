@@ -1,8 +1,8 @@
 //go:build windows
 
-// Package adapter enumerates Windows network adapters by LUID. Used by
-// OpStartChain to discover the WinTUN adapter that sing-box just created
-// (sing-box does not support attach-by-name; we discover by before/after diff).
+// Package adapter enumerates Windows network adapters by LUID. Kept for
+// diagnostics; OpStartChain now gets the WinTUN LUID directly from the
+// adapter the helper creates before sing-box starts.
 package adapter
 
 import (

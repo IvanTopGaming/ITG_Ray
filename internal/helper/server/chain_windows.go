@@ -20,7 +20,6 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/itg-team/itg-ray/internal/configgen"
-	"github.com/itg-team/itg-ray/internal/helper/adapter"
 	"github.com/itg-team/itg-ray/internal/helper/dns"
 	"github.com/itg-team/itg-ray/internal/helper/gateway"
 	"github.com/itg-team/itg-ray/internal/helper/route"
@@ -68,6 +67,7 @@ type chainState struct {
 	stopping        bool
 	singbox         *supervisor.Child
 	xray            *supervisor.Child
+	tunName         string
 	tunLUID         uint64
 	peerRoute       route.Entry // /32 host route we added for the VLESS server
 	extraPeerRoutes []route.Entry
@@ -169,13 +169,13 @@ func newSessionID() string {
 }
 
 // NewStartChainHandler is the OpStartChain handler. It atomically
-// captures restore state, applies the peer-route, spawns the cores, and
-// discovers the new TUN adapter. Sing-box's auto_route owns the catch-all
-// routes and DNS hijack natively. Any mid-flow failure rolls back.
+// captures restore state, creates the TUN adapter, applies the peer-route,
+// and spawns the cores. Sing-box's auto_route owns the catch-all routes and
+// DNS hijack natively. Any mid-flow failure rolls back.
 //
 //nolint:gocyclo,gocognit // orchestration sequence requires linear control flow so the rollback-flag pattern stays obvious
 func NewStartChainHandler() Handler {
-	return func(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
+	return func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
 		var a StartChainArgs
 		if err := json.Unmarshal(args, &a); err != nil {
 			return nil, fmt.Errorf("decode args: %w", err)
@@ -206,12 +206,13 @@ func NewStartChainHandler() Handler {
 		state := &chainState{
 			sessionID: newSessionID(),
 			dnsAlias:  a.DnsAlias,
+			tunName:   a.TunName,
 		}
 
 		// rollback runs in reverse order of operations performed; only the
 		// operations whose `done` flag is set actually reverse.
 		var (
-			doneRuntime, doneRouteSnap, donePeerRoute, doneDnsSnap, doneSingbox, doneXray, doneNrpt bool
+			doneRuntime, doneRouteSnap, donePeerRoute, doneDnsSnap, doneSingbox, doneXray, doneNrpt, doneTunAdapter bool
 		)
 		rollback := func() {
 			if doneXray && state.xray != nil {
@@ -239,6 +240,12 @@ func NewStartChainHandler() Handler {
 			}
 			for _, e := range state.extraPeerRoutes {
 				_ = route.Remove(e)
+			}
+			if doneTunAdapter {
+				if err := closeTunAdapter(state.tunName); err != nil {
+					slog.Warn("chain teardown: close tun adapter failed", slog.String("scope", "helper"),
+						slog.String("session", state.sessionID), slog.String("err", logging.RedactError(err)))
+				}
 			}
 			_ = doneRouteSnap // snapshot is read-only; nothing to roll back
 			if doneRuntime {
@@ -283,6 +290,18 @@ func NewStartChainHandler() Handler {
 			}
 			state.snapshot = snap
 			doneRouteSnap = true
+		}
+
+		if !sysproxyMode {
+			ad, err := ensureTunAdapter(a.TunName)
+			if err != nil {
+				rollback()
+				slog.Error("chain start failed", slog.String("scope", "helper"),
+					slog.String("stage", "tun-adapter"), slog.String("err", logging.RedactError(err)))
+				return nil, fmt.Errorf("tun adapter: %w", err)
+			}
+			state.tunLUID = ad.LUID()
+			doneTunAdapter = true
 		}
 
 		// Step 4: peer-route via current default gateway.
@@ -362,20 +381,7 @@ func NewStartChainHandler() Handler {
 			doneDnsSnap = true
 		}
 
-		// Step 6: snapshot adapters before spawning sing-box (TUN mode only).
-		var before []adapter.Adapter
-		if !sysproxyMode {
-			var err error
-			before, err = adapter.Snapshot()
-			if err != nil {
-				rollback()
-				slog.Error("chain start failed", slog.String("scope", "helper"),
-					slog.String("stage", "adapter-snapshot"), slog.String("err", logging.RedactError(err)))
-				return nil, fmt.Errorf("adapter.Snapshot(before): %w", err)
-			}
-		}
-
-		// Step 7: spawn sing-box.
+		// Step 6: spawn sing-box. It opens the adapter created above by name.
 		sbExe, err := binaryPath("sing-box.exe")
 		if err != nil {
 			rollback()
@@ -401,41 +407,7 @@ func NewStartChainHandler() Handler {
 		}
 		doneSingbox = true
 
-		// Step 8: discover the new adapter (poll up to 10s). TUN mode only.
-		if !sysproxyMode {
-			var tunAdapter *adapter.Adapter
-			deadline := time.Now().Add(10 * time.Second)
-			for time.Now().Before(deadline) {
-				select {
-				case <-ctx.Done():
-					slog.Error("chain start failed", slog.String("scope", "helper"),
-						slog.String("stage", "adapter-discovery"), slog.String("err", logging.RedactError(ctx.Err())))
-					rollback()
-					return nil, ctx.Err()
-				default:
-				}
-				cur, err := adapter.Snapshot()
-				if err == nil {
-					added := adapter.Diff(before, cur)
-					if len(added) > 0 {
-						ad := added[0]
-						tunAdapter = &ad
-						break
-					}
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
-			if tunAdapter == nil {
-				rollback()
-				slog.Error("chain start failed", slog.String("scope", "helper"),
-					slog.String("stage", "adapter-poll-timeout"),
-					slog.String("err", "sing-box did not create a TUN adapter within 10s"))
-				return nil, errors.New("sing-box did not create a TUN adapter within 10s")
-			}
-			state.tunLUID = tunAdapter.LUID
-		}
-
-		// Step 9: spawn xray. (sing-box auto_route now owns catch-all routes
+		// Step 7: spawn xray. (sing-box auto_route now owns catch-all routes
 		// and DNS hijack natively; helper no longer installs them.)
 		xrExe, err := binaryPath("xray.exe")
 		if err != nil {
@@ -467,7 +439,7 @@ func NewStartChainHandler() Handler {
 		// non-fatal (last-cached values are returned).
 		state.xrayAPI = xrayapi.New(fmt.Sprintf("127.0.0.1:%d", configgen.XrayAPIPort))
 
-		// Step 9.5: install an NRPT rule that forces every DNS query to
+		// Step 7.5: install an NRPT rule that forces every DNS query to
 		// 1.1.1.1, the transit IP. Without this, Windows resolver queries
 		// the per-adapter DNS servers (TUN gets sing-box's auto_route gateway
 		// 198.18.0.x — silent at gateway IP — while Ethernet keeps the ISP
@@ -488,7 +460,7 @@ func NewStartChainHandler() Handler {
 			}
 		}
 
-		// Step 10: persist undo journal.
+		// Step 8: persist undo journal.
 		if err := undo.Save(undoPath(), undo.Journal{
 			TunName:  a.TunName,
 			Routes:   state.snapshot,
@@ -706,6 +678,11 @@ func stopActiveChainLocked() []string {
 		}
 	}
 	s.extraPeerRoutes = kept
+	if s.tunName != "" {
+		if err := closeTunAdapter(s.tunName); err != nil {
+			errs = append(errs, "tun adapter Close: "+err.Error())
+		}
+	}
 	if s.snapshot != nil {
 		current, err := snapshotChainRoutes()
 		if err != nil {

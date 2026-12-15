@@ -16,23 +16,12 @@ import (
 // HelperAdapter wraps an *internal/helper/client.Client so it satisfies
 // the chainctl.HelperClient surface.
 //
-// IMPORTANT: the Plan-B helper bundles route-snapshot, peer-route, TUN
-// discovery, and sing-box/xray spawn inside the OpStartChain handler
-// (see internal/helper/server/chain_windows.go). The granular ops listed
-// in HelperClient (TunCreate, RouteSnapshot, RouteAdd, DnsSet, …) DO
-// exist as separate handlers but are not needed when StartChain runs:
-// calling them in addition would either duplicate work (RouteSnapshot)
-// or fail because StartChain already owns the resource (TunCreate /
-// RouteAdd on the same /32). The chainctl Controller calls the granular
-// ops via this adapter; we make those no-ops so the Controller's bringUp
-// sequence works in production while the unit tests still get full
-// per-op coverage against the in-memory fake.
-//
-// C.T10 will revisit this once the GUI integrates with the real helper
-// — at that point we may either delete the granular ops from
-// HelperClient, or split OpStartChain into its components on the helper
-// side. For now: StartChain + StopChain + ServiceStatus do real work;
-// everything else is a no-op.
+// IMPORTANT: the helper bundles route-snapshot, peer-route and
+// sing-box/xray spawn inside OpStartChain (see
+// internal/helper/server/chain_windows.go). TunCreate/TunDestroy are
+// real ops: the helper creates the WinTUN adapter before StartChain and
+// sing-box attaches to it by interface name. Route/DNS granular ops stay
+// no-ops because OpStartChain/OpStopChain already own them.
 //
 // Server endpoint: OpStartChain requires ServerHost/ServerPort in its
 // args (the helper resolves the host and adds a /32 peer-route via the
@@ -139,15 +128,29 @@ func (a *HelperAdapter) ServiceStatus(ctx context.Context) (ChainState, error) {
 	}, nil
 }
 
-// The remaining ops are no-ops because OpStartChain bundles them on the
-// helper side (see comment on HelperAdapter). They satisfy the interface
-// so chainctl.Controller's bringUp / tearDown sequence type-checks.
+func (a *HelperAdapter) TunCreate(ctx context.Context, name, _ string) error {
+	args, err := json.Marshal(helperserver.TunCreateArgs{Name: name})
+	if err != nil {
+		return fmt.Errorf("marshal TunCreate: %w", err)
+	}
+	if _, err := a.c.Call(ctx, protocol.OpTunCreate, args); err != nil {
+		return err
+	}
+	return nil
+}
 
-// TunCreate is a no-op (handled inside OpStartChain).
-func (a *HelperAdapter) TunCreate(_ context.Context, _, _ string) error { return nil }
+func (a *HelperAdapter) TunDestroy(ctx context.Context) error {
+	args, err := json.Marshal(helperserver.TunDestroyArgs{Name: a.tunName})
+	if err != nil {
+		return fmt.Errorf("marshal TunDestroy: %w", err)
+	}
+	if _, err := a.c.Call(ctx, protocol.OpTunDestroy, args); err != nil {
+		return err
+	}
+	return nil
+}
 
-// TunDestroy is a no-op (handled inside OpStopChain).
-func (a *HelperAdapter) TunDestroy(_ context.Context) error { return nil }
+// The remaining ops are no-ops because OpStartChain/OpStopChain bundle them.
 
 // RouteSnapshot is a no-op (handled inside OpStartChain).
 func (a *HelperAdapter) RouteSnapshot(_ context.Context) error { return nil }

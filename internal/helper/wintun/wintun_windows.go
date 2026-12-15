@@ -6,10 +6,17 @@
 package wintun
 
 import (
+	"crypto/md5" //nolint:gosec // deterministic GUID, not a security hash
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
 
+	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wintun"
 )
+
+const tunnelType = "sing-tun"
 
 // Adapter is one WinTUN adapter — created by Helper, used by sing-box via
 // interface name attach.
@@ -17,12 +24,29 @@ type Adapter struct {
 	a *wintun.Adapter
 }
 
-// Create allocates a new WinTUN adapter with the given user-visible name and
-// the canonical "ITG Ray" tunnel type.
+func adapterGUID(name string) *windows.GUID {
+	sum := md5.Sum([]byte("wintun" + name))
+	return &windows.GUID{
+		Data1: binary.LittleEndian.Uint32(sum[0:4]),
+		Data2: binary.LittleEndian.Uint16(sum[4:6]),
+		Data3: binary.LittleEndian.Uint16(sum[6:8]),
+		Data4: [8]byte{sum[8], sum[9], sum[10], sum[11], sum[12], sum[13], sum[14], sum[15]},
+	}
+}
+
+// Create allocates (or adopts) the WinTUN adapter sing-box attaches to by
+// interface name. The GUID matches sing-tun's device-name derivation so
+// sing-box opens this adapter instead of creating a second one.
 func Create(name string) (*Adapter, error) {
-	a, err := wintun.CreateAdapter(name, "ITG Ray", nil)
+	a, err := wintun.CreateAdapter(name, tunnelType, adapterGUID(name))
 	if err != nil {
-		return nil, fmt.Errorf("wintun.CreateAdapter: %w", err)
+		if !errors.Is(err, os.ErrExist) && !errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
+			return nil, fmt.Errorf("wintun.CreateAdapter: %w", err)
+		}
+		a, err = wintun.OpenAdapter(name)
+		if err != nil {
+			return nil, fmt.Errorf("wintun.OpenAdapter: %w", err)
+		}
 	}
 	return &Adapter{a: a}, nil
 }

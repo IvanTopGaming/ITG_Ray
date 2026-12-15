@@ -33,6 +33,31 @@ var (
 	tunAdapters = map[string]*wintun.Adapter{}
 )
 
+func ensureTunAdapter(name string) (*wintun.Adapter, error) {
+	tunMu.Lock()
+	defer tunMu.Unlock()
+	if ad, ok := tunAdapters[name]; ok {
+		return ad, nil
+	}
+	ad, err := wintun.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	tunAdapters[name] = ad
+	return ad, nil
+}
+
+func closeTunAdapter(name string) error {
+	tunMu.Lock()
+	defer tunMu.Unlock()
+	ad, ok := tunAdapters[name]
+	if !ok {
+		return nil
+	}
+	delete(tunAdapters, name)
+	return ad.Close()
+}
+
 // NewTunCreateHandler creates a WinTUN adapter and stores it under its name.
 func NewTunCreateHandler() Handler {
 	return func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
@@ -44,18 +69,12 @@ func NewTunCreateHandler() Handler {
 			return nil, fmt.Errorf("name is required")
 		}
 		slog.Info("tun create", slog.String("scope", "helper"), slog.String("name", a.Name))
-		tunMu.Lock()
-		defer tunMu.Unlock()
-		if _, exists := tunAdapters[a.Name]; exists {
-			return nil, fmt.Errorf("adapter %q already exists", a.Name)
-		}
-		ad, err := wintun.Create(a.Name)
+		ad, err := ensureTunAdapter(a.Name)
 		if err != nil {
 			slog.Error("tun create failed", slog.String("scope", "helper"),
 				slog.String("name", a.Name), slog.String("err", logging.RedactError(err)))
 			return nil, err
 		}
-		tunAdapters[a.Name] = ad
 		return json.Marshal(TunCreateResult{LUID: ad.LUID()})
 	}
 }
@@ -68,18 +87,11 @@ func NewTunDestroyHandler() Handler {
 			return nil, fmt.Errorf("decode args: %w", err)
 		}
 		slog.Info("tun destroy", slog.String("scope", "helper"), slog.String("name", a.Name))
-		tunMu.Lock()
-		defer tunMu.Unlock()
-		ad, ok := tunAdapters[a.Name]
-		if !ok {
-			return nil, fmt.Errorf("adapter %q not found", a.Name)
-		}
-		if err := ad.Close(); err != nil {
+		if err := closeTunAdapter(a.Name); err != nil {
 			slog.Error("tun destroy failed", slog.String("scope", "helper"),
 				slog.String("name", a.Name), slog.String("err", logging.RedactError(err)))
 			return nil, err
 		}
-		delete(tunAdapters, a.Name)
 		return json.RawMessage(`{}`), nil
 	}
 }
