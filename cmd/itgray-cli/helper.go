@@ -15,6 +15,7 @@ const helperServiceName = "ITGRayHelper"
 
 func newHelperCmd() *cobra.Command {
 	h := &cobra.Command{Use: "helper", Short: "manage the ITGRayHelper Windows service"}
+	var installOwner, reinstallOwner uint32
 
 	install := &cobra.Command{
 		Use:   "install [path-to-helper.exe]",
@@ -32,15 +33,15 @@ func newHelperCmd() *cobra.Command {
 			if _, err := os.Stat(abs); err != nil {
 				return fmt.Errorf("helper binary not found at %s: %w", abs, err)
 			}
-			sid, err := currentUserSID()
+			sid, err := helperOwnerSID(installOwner)
 			if err != nil {
-				return fmt.Errorf("get current user sid: %w", err)
-			}
-			if err := auth.Seed(sid); err != nil {
-				return fmt.Errorf("seed allow-list: %w", err)
+				return fmt.Errorf("identify helper owner: %w", err)
 			}
 			if err := svcmgr.Install(helperServiceName, abs, "ITG Ray helper service"); err != nil {
 				return err
+			}
+			if err := auth.Seed(sid); err != nil {
+				return fmt.Errorf("seed allow-list: %w", err)
 			}
 			// Auto-start so the GUI [Install] button takes the helper
 			// straight to 'running' instead of leaving it 'stopped' and
@@ -52,6 +53,7 @@ func newHelperCmd() *cobra.Command {
 			return nil
 		},
 	}
+	install.Flags().Uint32Var(&installOwner, "owner-pid", 0, "use the initiating bridge process as the helper owner")
 	h.AddCommand(install)
 
 	h.AddCommand(&cobra.Command{
@@ -122,6 +124,10 @@ func newHelperCmd() *cobra.Command {
 				return fmt.Errorf("helper binary not found at %s: %w", abs, err)
 			}
 
+			sid, err := helperOwnerSID(reinstallOwner)
+			if err != nil {
+				return fmt.Errorf("identify helper owner: %w", err)
+			}
 			if err := svcmgr.Stop(helperServiceName); err != nil && !svcmgr.IsNotRunning(err) && !svcmgr.IsNotInstalled(err) {
 				return fmt.Errorf("stop: %w", err)
 			}
@@ -129,15 +135,11 @@ func newHelperCmd() *cobra.Command {
 				return fmt.Errorf("uninstall: %w", err)
 			}
 
-			sid, err := currentUserSID()
-			if err != nil {
-				return fmt.Errorf("get current user sid: %w", err)
+			if err := svcmgr.Install(helperServiceName, abs, "ITG Ray helper service"); err != nil {
+				return fmt.Errorf("install: %w", err)
 			}
 			if err := auth.Seed(sid); err != nil {
 				return fmt.Errorf("seed allow-list: %w", err)
-			}
-			if err := svcmgr.Install(helperServiceName, abs, "ITG Ray helper service"); err != nil {
-				return fmt.Errorf("install: %w", err)
 			}
 			if err := svcmgr.Start(helperServiceName); err != nil {
 				return fmt.Errorf("start: %w", err)
@@ -146,6 +148,7 @@ func newHelperCmd() *cobra.Command {
 			return nil
 		},
 	}
+	reinstall.Flags().Uint32Var(&reinstallOwner, "owner-pid", 0, "use the initiating bridge process as the helper owner")
 	h.AddCommand(reinstall)
 
 	h.AddCommand(&cobra.Command{

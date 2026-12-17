@@ -12,13 +12,9 @@ import (
 
 func TestWindows_RoundTrip(t *testing.T) {
 	m := New()
-	pre, _ := m.IsSet()
-	t.Cleanup(func() {
-		if pre {
-			return
-		}
-		_ = m.Clear()
-	})
+	pre, err := m.IsSet()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Clear() })
 	require.NoError(t, m.Set(Settings{Socks: "127.0.0.1:65432"}))
 	on, err := m.IsSet()
 	require.NoError(t, err)
@@ -26,7 +22,7 @@ func TestWindows_RoundTrip(t *testing.T) {
 	require.NoError(t, m.Clear())
 	on, err = m.IsSet()
 	require.NoError(t, err)
-	require.False(t, on)
+	require.Equal(t, pre, on)
 }
 
 func TestWindows_Set_TriProtocolString(t *testing.T) {
@@ -59,10 +55,12 @@ func TestWindows_Set_OnlySocks(t *testing.T) {
 
 func TestWindows_Set_BothEmpty_ClearsRegistry(t *testing.T) {
 	m := New()
+	pre, err := m.IsSet()
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = m.Clear() })
 	require.NoError(t, m.Set(Settings{Socks: "127.0.0.1:1090"}))
 	require.NoError(t, m.Set(Settings{}))
 	on, err := m.IsSet()
 	require.NoError(t, err)
-	require.False(t, on)
+	require.Equal(t, pre, on)
 }

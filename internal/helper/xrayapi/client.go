@@ -34,24 +34,9 @@ func New(addr string) *Client { return &Client{addr: addr} }
 // Lazy-dials on first call; on any error returns (0, 0, err) and clears
 // the cached connection so the next call retries.
 func (c *Client) Counters(ctx context.Context) (up, down uint64, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.client == nil {
-		conn, err := grpc.NewClient(c.addr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
-		if err != nil {
-			return 0, 0, fmt.Errorf("create xray api client: %w", err)
-		}
-		c.conn = conn
-		c.client = statsservice.NewStatsServiceClient(conn)
-	}
-
-	resp, err := c.client.QueryStats(ctx, &statsservice.QueryStatsRequest{Pattern: "outbound>>>proxy", Reset_: false})
+	resp, err := c.query(ctx, "outbound>>>proxy")
 	if err != nil {
-		_ = c.resetLocked()
-		return 0, 0, fmt.Errorf("QueryStats(outbound>>>proxy): %w", err)
+		return 0, 0, err
 	}
 	for _, st := range resp.GetStat() {
 		if st == nil || st.Value < 0 {
@@ -65,6 +50,60 @@ func (c *Client) Counters(ctx context.Context) (up, down uint64, err error) {
 		}
 	}
 	return up, down, nil
+}
+
+type PeerTraffic struct {
+	Inbound, Sent, Received uint64
+}
+
+func (c *Client) PeerCounters(ctx context.Context, tags map[string]string) (map[string]PeerTraffic, error) {
+	resp, err := c.query(ctx, ">>>traffic>>>")
+	if err != nil {
+		return nil, err
+	}
+	values := make(map[string]uint64, len(resp.GetStat()))
+	for _, st := range resp.GetStat() {
+		if st != nil && st.Value >= 0 {
+			values[st.Name] = uint64(st.Value)
+		}
+	}
+	traffic := make(map[string]PeerTraffic, len(tags))
+	for tag := range tags {
+		in := "socks-in"
+		if tag != "proxy" {
+			in += "-" + tag
+		}
+		received, haveInbound := values["inbound>>>"+in+">>>traffic>>>uplink"]
+		sent, haveSent := values["outbound>>>"+tag+">>>traffic>>>uplink"]
+		down, haveDown := values["outbound>>>"+tag+">>>traffic>>>downlink"]
+		if haveInbound && haveSent && haveDown {
+			traffic[tag] = PeerTraffic{Inbound: received, Sent: sent, Received: down}
+		}
+	}
+	return traffic, nil
+}
+
+func (c *Client) query(ctx context.Context, pattern string) (*statsservice.QueryStatsResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.client == nil {
+		conn, err := grpc.NewClient(c.addr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("create xray api client: %w", err)
+		}
+		c.conn = conn
+		c.client = statsservice.NewStatsServiceClient(conn)
+	}
+
+	resp, err := c.client.QueryStats(ctx, &statsservice.QueryStatsRequest{Pattern: pattern})
+	if err != nil {
+		_ = c.resetLocked()
+		return nil, fmt.Errorf("QueryStats(%s): %w", pattern, err)
+	}
+	return resp, nil
 }
 
 // Close releases the gRPC connection. Idempotent.

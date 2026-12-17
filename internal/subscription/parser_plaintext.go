@@ -3,6 +3,7 @@ package subscription
 
 import (
 	"bufio"
+	"errors"
 	"strings"
 
 	"github.com/itg-team/itg-ray/internal/ruleshare"
@@ -16,7 +17,23 @@ type ParseResult struct {
 	Configs     []vless.Config
 	Skipped     map[string]int
 	Invalid     int
+	Reasons     map[string]int
 	RoutingLink string
+}
+
+func (r *ParseResult) reason(reason string) {
+	if r.Reasons == nil {
+		r.Reasons = make(map[string]int)
+	}
+	r.Reasons[reason]++
+}
+
+func (r *ParseResult) compatible(c *vless.Config) bool {
+	if _, err := c.Normalize(); err != nil {
+		r.reason(strings.TrimPrefix(err.Error(), vless.ErrIncompatible.Error()+": "))
+		return false
+	}
+	return true
 }
 
 // ParsePlaintext parses a newline-separated list of URIs and keeps only valid vless:// entries.
@@ -38,16 +55,21 @@ func ParsePlaintext(s string) (ParseResult, error) {
 		scheme := schemeOf(line)
 		if scheme != "vless" {
 			if scheme != "" {
-				r.Skipped[scheme]++
+				r.Skipped[safeProtocol(scheme)]++
 			}
 			continue
 		}
 		c, err := vless.ParseURL(line)
 		if err != nil {
+			if errors.Is(err, vless.ErrIncompatible) {
+				r.reason(strings.TrimPrefix(err.Error(), vless.ErrIncompatible.Error()+": "))
+			} else {
+				r.reason("invalid VLESS URI")
+			}
 			r.Invalid++
 			continue
 		}
-		if _, nerr := c.Normalize(); nerr != nil {
+		if !r.compatible(&c) {
 			r.Invalid++
 			continue
 		}

@@ -3,12 +3,18 @@
 package bindings
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
+
+	"github.com/itg-team/itg-ray/internal/helper/client"
+	"github.com/itg-team/itg-ray/internal/helper/protocol"
+	"golang.org/x/sys/windows"
 )
 
 // defaultCLIPath returns the itgray-cli.exe path resolved alongside the
@@ -62,19 +68,22 @@ func fileExists(p string) bool {
 // The PowerShell -Wait flag blocks until the elevated child exits, so the
 // frontend's "Working…" indicator stays correct without extra polling.
 func elevateCLI(args ...string) error {
+	if len(args) != 2 || args[0] != "helper" {
+		return fmt.Errorf("invalid helper command")
+	}
+	install := args[1] == "install" || args[1] == "reinstall"
+	if install {
+		args = append(args, fmt.Sprintf("--owner-pid=%d", os.Getpid()))
+	} else if args[1] != "start" && args[1] != "stop" && args[1] != "restart" {
+		return fmt.Errorf("invalid helper operation")
+	}
 	cliPath := defaultCLIPath()
+	if !filepath.IsAbs(cliPath) {
+		return fmt.Errorf("cannot locate the installed CLI")
+	}
 	if _, err := os.Stat(cliPath); err != nil {
 		return fmt.Errorf("itgray-cli.exe not found at %s: %w", cliPath, err)
 	}
-
-	// Build -ArgumentList: each token wrapped in single quotes (PowerShell
-	// string literal syntax). Caller-supplied tokens that already contain a
-	// single quote are escaped by doubling them, per PS literal rules.
-	quoted := make([]string, 0, len(args))
-	for _, a := range args {
-		quoted = append(quoted, "'"+strings.ReplaceAll(a, "'", "''")+"'")
-	}
-	argList := strings.Join(quoted, ", ")
 
 	// `-ErrorAction Stop` + try/catch is required so a UAC dismissal
 	// becomes a terminating error and surfaces as a non-zero exit. Without
@@ -86,23 +95,39 @@ func elevateCLI(args ...string) error {
 	// localized Windows error message (e.g. Russian under ru-RU locale)
 	// reaches Go as valid UTF-8 instead of OEM/CP866 bytes that render as
 	// mojibake in the React inline-error block.
-	psCmd := fmt.Sprintf(
-		"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "+
-			"$OutputEncoding = [System.Text.Encoding]::UTF8; "+
-			"try { $p = Start-Process -FilePath '%s' -ArgumentList @(%s) "+
-			"-Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop; "+
-			"exit $p.ExitCode } "+
-			"catch { Write-Host $_.Exception.Message; exit 1 }",
-		strings.ReplaceAll(cliPath, "'", "''"),
-		argList,
-	)
-
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCmd)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	const psCmd = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+		"$OutputEncoding = [System.Text.Encoding]::UTF8; " +
+		"try { $p = Start-Process -FilePath $env:ITGRAY_CLI -ArgumentList $env:ITGRAY_ARGS " +
+		"-Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop; " +
+		"exit $p.ExitCode } " +
+		"catch { Write-Host $_.Exception.Message; exit 1 }"
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return err
+	}
+	psPath := filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
+	cmd := &exec.Cmd{
+		Path:        psPath,
+		Args:        []string{psPath, "-NoProfile", "-NonInteractive", "-Command", psCmd},
+		Env:         append(os.Environ(), "ITGRAY_CLI="+cliPath, "ITGRAY_ARGS="+windows.ComposeCommandLine(args)),
+		SysProcAttr: &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW},
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("elevated cli %v failed: %w (output: %s)",
 			args, err, strings.TrimSpace(string(out)))
+	}
+	if install {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		c, err := client.Dial(ctx, `\\.\pipe\ITGRay.Helper.v1`)
+		if err != nil {
+			return fmt.Errorf("installed helper unavailable: %w", err)
+		}
+		defer func() { _ = c.Close() }()
+		if _, err := c.Call(ctx, protocol.OpServiceStatus, nil); err != nil {
+			return fmt.Errorf("installed helper denied the initiating user or failed its status check: %w", err)
+		}
 	}
 	return nil
 }

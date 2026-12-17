@@ -7,39 +7,56 @@ import (
 	"github.com/itg-team/itg-ray/internal/vless"
 )
 
-func applyXrayStream(c *vless.Config, s xrayStream) (bool, bool) {
-	if s.Address != "" || s.Port != 0 || hasJSONValue(s.FinalMask) {
-		return false, true
+func applyXrayStream(c *vless.Config, s xrayStream) (unsupported string, valid bool) {
+	if s.Address != "" || s.Port != 0 {
+		return "Xray stream address or port override", true
+	}
+	if hasJSONValue(s.FinalMask) {
+		return "Xray finalmask", true
 	}
 	network := s.Network
+	if s.Method != nil {
+		network = *s.Method
+	}
+	network = strings.ToLower(network)
 	switch network {
 	case "raw":
 		network = "tcp"
 	case "splithttp":
 		network = "xhttp"
+	case "websocket":
+		network = "ws"
 	}
 	transport, ok := vless.ParseTransport(network)
 	if !ok {
-		return true, false
+		return "", false
 	}
-	security, ok := vless.ParseSecurity(s.Security)
+	security, ok := vless.ParseSecurity(strings.ToLower(s.Security))
 	if !ok {
-		return true, false
+		return "", false
 	}
 	c.Transport = transport
 	c.Security = security
 	switch security {
 	case vless.SecurityTLS:
-		if hasJSONValue(s.TLS.Certificates) || s.TLS.PinnedPeerCertSHA256 != "" || s.TLS.VerifyPeerCertByName != "" || s.TLS.ECHConfigList != "" {
-			return false, true
+		if hasJSONValue(s.TLS.Certificates) || s.TLS.ECHConfigList != "" {
+			return "Xray TLS certificates or ECH", true
 		}
+		if s.TLS.DisableSystemRoot || s.TLS.UseSystemCA {
+			return "Xray TLS trust store", true
+		}
+		if s.TLS.MinVersion != "" || s.TLS.MaxVersion != "" || s.TLS.CipherSuites != "" || len(s.TLS.CurvePreferences) > 0 || s.TLS.EnableSessionResumption {
+			return "Xray TLS handshake options", true
+		}
+		c.PinnedPeerCertSHA256 = s.TLS.PinnedPeerCertSHA256
+		c.VerifyPeerCertByName = s.TLS.VerifyPeerCertByName
 		c.SNI = s.TLS.ServerName
 		c.ALPN = s.TLS.ALPN
 		c.Fingerprint = s.TLS.Fingerprint
 		c.AllowInsecure = s.TLS.AllowInsecure
 	case vless.SecurityReality:
 		if s.Reality.Mldsa65Verify != "" {
-			return false, true
+			return "Xray REALITY mldsa65Verify", true
 		}
 		c.SNI = s.Reality.ServerName
 		c.Fingerprint = s.Reality.Fingerprint
@@ -60,7 +77,7 @@ func applyXrayStream(c *vless.Config, s xrayStream) (bool, bool) {
 			break
 		}
 		if hasJSONValue(tcp.Header.Request) {
-			return false, true
+			return "Xray TCP header request", true
 		}
 		c.HeaderType = tcp.Header.Type
 	case vless.TransportWS:
@@ -75,26 +92,22 @@ func applyXrayStream(c *vless.Config, s xrayStream) (bool, bool) {
 		if h == nil {
 			break
 		}
-		if unsupportedXrayHTTP(*h) {
-			return false, true
-		}
-		if hasJSONValue(h.Extra) {
+		if h.Extra != nil {
 			var extra xrayHTTP
 			if json.Unmarshal(h.Extra, &extra) != nil {
-				return true, false
+				return "", false
 			}
-			if unsupportedXrayHTTP(extra) {
-				return false, true
-			}
-			if len(extra.Headers) > 0 {
-				return false, true
-			}
+			extra.Host, extra.Path, extra.Mode = h.Host, h.Path, h.Mode
+			h = &extra
+		}
+		if reason := unsupportedXrayHTTP(h); reason != "" {
+			return reason, true
 		}
 		c.XHTTPMode = h.Mode
 		return applyXrayHTTP(c, *h)
 	case vless.TransportGRPC:
 		if s.GRPC.Authority != "" {
-			return false, true
+			return "Xray gRPC authority", true
 		}
 		c.GRPCServiceName = s.GRPC.ServiceName
 		if s.GRPC.MultiMode {
@@ -104,29 +117,45 @@ func applyXrayStream(c *vless.Config, s xrayStream) (bool, bool) {
 		c.Seed = s.KCP.Seed
 		c.HeaderType = s.KCP.Header.Type
 	case vless.TransportQUIC:
-		c.QUICSec = s.QUIC.Security
-		c.QUICKey = s.QUIC.Key
-		c.HeaderType = s.QUIC.Header.Type
+		return "QUIC transport was removed from Xray", true
 	}
-	return true, true
+	return "", true
 }
 
-func applyXrayHTTP(c *vless.Config, h xrayHTTP) (bool, bool) {
+func applyXrayHTTP(c *vless.Config, h xrayHTTP) (unsupported string, valid bool) {
 	c.Path = h.Path
 	c.WSHost = h.Host
 	for key, value := range h.Headers {
-		if !strings.EqualFold(key, "Host") {
-			return false, true
+		if !strings.EqualFold(key, "Host") || len(h.Headers) > 1 {
+			return "Xray HTTP headers", true
 		}
 		if c.WSHost == "" {
 			c.WSHost = value
 		}
 	}
-	return true, true
+	return "", true
 }
 
-func unsupportedXrayHTTP(h xrayHTTP) bool {
-	return hasJSONValue(h.DownloadSettings) || h.XPaddingObfsMode || h.NoGRPCHeader || h.NoSSEHeader ||
-		h.XPaddingKey != "" || h.XPaddingHeader != "" || h.XPaddingPlacement != "" || h.XPaddingMethod != "" ||
-		h.UplinkHTTPMethod != "" || h.SessionPlacement != "" || h.SessionKey != "" || h.SeqPlacement != "" || h.SeqKey != "" || h.UplinkDataPlacement != "" || h.UplinkDataKey != ""
+func unsupportedXrayHTTP(h *xrayHTTP) string {
+	switch {
+	case hasJSONValue(h.DownloadSettings):
+		return "XHTTP downloadSettings"
+	case len(h.Headers) > 0:
+		return "XHTTP headers"
+	case hasJSONValue(h.Xmux) || hasJSONValue(h.H2Params):
+		return "XHTTP xmux or h2Params"
+	case h.SessionIDTable != "" || hasJSONValue(h.SessionIDLength):
+		return "XHTTP sessionIDTable or sessionIDLength"
+	case hasJSONValue(h.UplinkChunkSize) || hasJSONValue(h.ScMaxEachPostBytes) || hasJSONValue(h.ScMinPostsIntervalMs) || hasJSONValue(h.ScStreamUpServerSecs) || h.ScMaxBufferedPosts != 0 || h.ServerMaxHeaderBytes != 0:
+		return "XHTTP transfer limits"
+	case h.SessionPlacement != "" || h.SessionKey != "" || h.SessionIDPlacement != "" || h.SessionIDKey != "":
+		return "XHTTP sessionIDPlacement or sessionIDKey"
+	case hasJSONValue(h.XPaddingBytes) || h.XPaddingObfsMode || h.XPaddingKey != "" || h.XPaddingHeader != "" || h.XPaddingPlacement != "" || h.XPaddingMethod != "":
+		return "XHTTP padding"
+	case h.NoGRPCHeader || h.NoSSEHeader:
+		return "XHTTP header options"
+	case h.UplinkHTTPMethod != "" || h.SeqPlacement != "" || h.SeqKey != "" || h.UplinkDataPlacement != "" || h.UplinkDataKey != "":
+		return "XHTTP uplink or sequence options"
+	}
+	return ""
 }

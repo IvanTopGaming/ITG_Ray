@@ -33,10 +33,14 @@ func TestResolveDNS(t *testing.T) {
 		in   config.DNS
 		want []string
 	}{
-		{name: "auto returns defaults", in: config.DNS{Mode: "auto"}, want: []string{"1.1.1.1", "8.8.8.8"}},
-		{name: "custom with servers", in: config.DNS{Mode: "custom", Servers: []string{"9.9.9.9", "1.0.0.1"}}, want: []string{"9.9.9.9", "1.0.0.1"}},
-		{name: "custom empty falls back", in: config.DNS{Mode: "custom", Servers: nil}, want: []string{"1.1.1.1", "8.8.8.8"}},
-		{name: "unknown mode falls back", in: config.DNS{Mode: "weird"}, want: []string{"1.1.1.1", "8.8.8.8"}},
+		{name: "auto", in: config.DNS{Mode: "auto"}, want: []string{"1.1.1.1"}},
+		{name: "custom", in: config.DNS{Mode: "custom", Servers: []string{"9.9.9.9"}}, want: []string{"9.9.9.9"}},
+		{name: "multiple", in: config.DNS{Mode: "custom", Servers: []string{"9.9.9.9", "1.0.0.1"}}},
+		{name: "custom empty", in: config.DNS{Mode: "custom"}},
+		{name: "unknown mode", in: config.DNS{Mode: "weird"}},
+		{name: "synthetic", in: config.DNS{Mode: "custom", Servers: []string{"198.19.0.2"}}},
+		{name: "reserved v6", in: config.DNS{Mode: "custom", Servers: []string{"fc00::3"}}},
+		{name: "unscoped v6", in: config.DNS{Mode: "custom", Servers: []string{"2001:db8::1"}}, want: []string{"2001:db8::1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -60,7 +64,7 @@ func TestResolveDNS_DefensiveCopy(t *testing.T) {
 	// Custom path: also assert mutation through the returned slice does not
 	// reach back into the caller's input slice (full isolation in both
 	// directions).
-	servers := []string{"9.9.9.9", "1.0.0.1"}
+	servers := []string{"9.9.9.9"}
 	got3 := ResolveDNS(config.DNS{Mode: "custom", Servers: servers})
 	got3[0] = "mutated"
 	require.Equal(t, "9.9.9.9", servers[0], "caller's input slice must not be aliased by the return")

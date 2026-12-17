@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	statsservice "github.com/xtls/xray-core/app/stats/command"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -93,6 +94,27 @@ func TestCounters_MissingStatsReturnsZero(t *testing.T) {
 	if up != 0 || down != 0 {
 		t.Fatalf("up=%d down=%d, want 0 0", up, down)
 	}
+}
+
+func TestPeerCountersRequireBothSidesOfEachBinding(t *testing.T) {
+	c, done := newTestClient(t, &fakeStatsServer{values: map[string]int64{
+		"inbound>>>socks-in>>>traffic>>>uplink":               21,
+		"outbound>>>proxy>>>traffic>>>uplink":                 0,
+		"outbound>>>proxy>>>traffic>>>downlink":               0,
+		"inbound>>>socks-in-proxy-extra>>>traffic>>>uplink":   11,
+		"outbound>>>proxy-extra>>>traffic>>>uplink":           15,
+		"outbound>>>proxy-extra>>>traffic>>>downlink":         43,
+		"inbound>>>socks-in-proxy-partial>>>traffic>>>uplink": 50,
+		"outbound>>>proxy-partial>>>traffic>>>uplink":         99,
+		"outbound>>>proxy-partial>>>traffic>>>downlink":       -1,
+	}})
+	defer done()
+	traffic, err := c.PeerCounters(t.Context(), map[string]string{"proxy": "a", "proxy-extra": "b", "proxy-partial": "c"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]PeerTraffic{
+		"proxy":       {Inbound: 21},
+		"proxy-extra": {Inbound: 11, Sent: 15, Received: 43},
+	}, traffic)
 }
 
 func TestClose_Idempotent(t *testing.T) {

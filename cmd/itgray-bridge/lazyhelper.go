@@ -82,9 +82,9 @@ func (l *lazyHelperClient) teardown(ctx context.Context, op func(c chainctl.Help
 	return op(c)
 }
 
-func (l *lazyHelperClient) StartChain(ctx context.Context, singboxJSON, xrayJSON []byte, mode chainctl.Mode) error {
-	return l.required(ctx, func(c chainctl.HelperClient) error {
-		return c.StartChain(ctx, singboxJSON, xrayJSON, mode)
+func (l *lazyHelperClient) StartChain(ctx context.Context, singboxJSON, xrayJSON []byte, mode chainctl.Mode, opts chainctl.SessionOptions) error {
+	return l.teardown(ctx, func(c chainctl.HelperClient) error {
+		return c.StartChain(ctx, singboxJSON, xrayJSON, mode, opts)
 	})
 }
 
@@ -125,10 +125,5 @@ func (l *lazyHelperClient) ServiceStatus(ctx context.Context) (chainctl.ChainSta
 	if err != nil {
 		return chainctl.ChainState{}, err
 	}
-	st, err := c.ServiceStatus(ctx)
-	if err != nil {
-		l.invalidate()
-		return chainctl.ChainState{}, err
-	}
-	return st, nil
+	return c.ServiceStatus(ctx)
 }

@@ -10,6 +10,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFetchRejectsTruncation(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(make([]byte, (10<<20)+1))
+	}))
+	defer ts.Close()
+	got, err := Fetch(t.Context(), FetchOptions{URL: ts.URL})
+	require.ErrorContains(t, err, "exceeds")
+	require.Empty(t, got.Body)
+	require.False(t, IsTransient(err))
+}
+
 func TestFetch_UserAgentAndAuth(t *testing.T) {
 	var gotUA, gotAuth string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

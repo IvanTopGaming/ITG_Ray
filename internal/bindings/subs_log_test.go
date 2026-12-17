@@ -12,12 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSubsService_SyncAll_LogsPerSubOutcome seeds two subscriptions — one
-// whose upstream 500s (sync fails) and one that returns a single valid
-// vless:// node (sync succeeds) — and asserts SyncAll does not abort on the
-// first failure: the per-sub failure must be swallowed (SyncAll's own
-// return stays nil) and therefore logged at Warn, plus an Info completion
-// summary with the ok/failed counts.
 func TestSubsService_SyncAll_LogsPerSubOutcome(t *testing.T) {
 	buf := logtest.Capture(t)
 
@@ -38,7 +32,7 @@ func TestSubsService_SyncAll_LogsPerSubOutcome(t *testing.T) {
 		{ID: "s2", Name: "works", URL: working.URL},
 	}))
 
-	require.NoError(t, svc.SyncAll())
+	require.ErrorContains(t, svc.SyncAll(), "s1")
 
 	out := buf.String()
 	if !strings.Contains(out, "[subs]") || !strings.Contains(out, "sub sync skipped") {

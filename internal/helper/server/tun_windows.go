@@ -36,8 +36,8 @@ var (
 func ensureTunAdapter(name string) (*wintun.Adapter, error) {
 	tunMu.Lock()
 	defer tunMu.Unlock()
-	if ad, ok := tunAdapters[name]; ok {
-		return ad, nil
+	if _, ok := tunAdapters[name]; ok {
+		return nil, fmt.Errorf("TUN adapter %q is already reserved", name)
 	}
 	ad, err := wintun.Create(name)
 	if err != nil {
@@ -54,8 +54,11 @@ func closeTunAdapter(name string) error {
 	if !ok {
 		return nil
 	}
+	if err := ad.Close(); err != nil {
+		return err
+	}
 	delete(tunAdapters, name)
-	return ad.Close()
+	return nil
 }
 
 // NewTunCreateHandler creates a WinTUN adapter and stores it under its name.
@@ -69,6 +72,11 @@ func NewTunCreateHandler() Handler {
 			return nil, fmt.Errorf("name is required")
 		}
 		slog.Info("tun create", slog.String("scope", "helper"), slog.String("name", a.Name))
+		chainMu.Lock()
+		defer chainMu.Unlock()
+		if activeSess != nil && activeSess.tunName == a.Name {
+			return nil, fmt.Errorf("adapter is owned by an active session")
+		}
 		ad, err := ensureTunAdapter(a.Name)
 		if err != nil {
 			slog.Error("tun create failed", slog.String("scope", "helper"),
@@ -87,6 +95,11 @@ func NewTunDestroyHandler() Handler {
 			return nil, fmt.Errorf("decode args: %w", err)
 		}
 		slog.Info("tun destroy", slog.String("scope", "helper"), slog.String("name", a.Name))
+		chainMu.Lock()
+		defer chainMu.Unlock()
+		if activeSess != nil && activeSess.tunName == a.Name {
+			return nil, fmt.Errorf("adapter is owned by an active session")
+		}
 		if err := closeTunAdapter(a.Name); err != nil {
 			slog.Error("tun destroy failed", slog.String("scope", "helper"),
 				slog.String("name", a.Name), slog.String("err", logging.RedactError(err)))

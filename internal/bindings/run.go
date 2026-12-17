@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/itg-team/itg-ray/internal/chainctl"
@@ -32,7 +33,10 @@ type RoutingAPI interface {
 // GetStatus). It is a thin translator between the JS surface and the
 // chainctl.Controller orchestrator: status transitions and errors flow
 // to the frontend via hub events that chainctl already publishes.
-type RunService struct{ d RunDeps }
+type RunService struct {
+	d         RunDeps
+	routingMu sync.Mutex
+}
 
 // NewRunService constructs a new RunService.
 func NewRunService(d RunDeps) *RunService { return &RunService{d: d} }
@@ -55,14 +59,30 @@ func (r *RunService) Disconnect() error {
 	return r.d.Chain.Stop(context.Background())
 }
 
+func (r *RunService) Reconnect(ctx context.Context, serverID, mode string) error {
+	return r.d.Chain.Reconnect(ctx, serverID, chainctl.Mode(mode))
+}
+
 // GetStatus returns the cached chain state as a JSON-serialisable map.
 // Reads from the Controller's in-memory snapshot — does not touch the
 // helper synchronously.
 func (r *RunService) GetStatus() map[string]any {
-	st, srv, mode := r.d.Chain.Status()
+	st, srv, mode, session := r.d.Chain.SessionStatus()
 	out := map[string]any{
-		"status": string(st),
-		"mode":   string(mode),
+		"status":              string(st),
+		"mode":                string(mode),
+		"sessionId":           session.ID,
+		"guardActive":         session.GuardActive,
+		"cleanupPending":      session.CleanupPending,
+		"statusUnavailable":   session.Unavailable,
+		"lastConfirmedAt":     session.LastConfirmedAt,
+		"localReady":          st == hub.StatusConnected && !session.Unavailable,
+		"lastProxyDownlinkAt": session.LastProxyDownlinkAt,
+		"connectedAt":         session.ConnectedAt,
+		"appliedRevision":     session.Revision.ID(),
+	}
+	if session.ServerID != "" {
+		out["serverId"] = session.ServerID
 	}
 	if srv != nil {
 		out["serverId"] = srv.ID
@@ -72,23 +92,32 @@ func (r *RunService) GetStatus() map[string]any {
 }
 
 var errNotConnected = errors.New("routing mode: not connected")
+var errSessionChanged = errors.New("routing mode: session changed")
 
-func (r *RunService) connected() bool {
+func (r *RunService) routingSession() (string, bool) {
 	if r.d.Connected != nil {
-		return r.d.Connected()
+		return "", r.d.Connected()
 	}
 	if r.d.Chain == nil {
-		return false
+		return "", false
 	}
-	st, _, _ := r.d.Chain.Status()
-	return st == hub.StatusConnected
+	st, _, _, session := r.d.Chain.SessionStatus()
+	return session.ID, st == hub.StatusConnected && !session.Unavailable
+}
+
+func (r *RunService) sameSession(id string) bool {
+	current, ok := r.routingSession()
+	return ok && current == id
 }
 
 func (r *RunService) SetRoutingMode(mode string) error {
 	if !clashapi.ValidMode(mode) {
 		return fmt.Errorf("routing mode: unknown mode %q", mode)
 	}
-	if !r.connected() || r.d.Routing == nil {
+	r.routingMu.Lock()
+	defer r.routingMu.Unlock()
+	id, ok := r.routingSession()
+	if !ok || r.d.Routing == nil {
 		return errNotConnected
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -96,20 +125,65 @@ func (r *RunService) SetRoutingMode(mode string) error {
 	if err := r.d.Routing.SetMode(ctx, mode); err != nil {
 		return err
 	}
-	_ = r.d.Routing.CloseConnections(ctx)
-	r.d.Hub.Publish(hub.Event{Name: hub.EventRoutingMode, Payload: map[string]any{"mode": mode}})
+	if !r.sameSession(id) {
+		return errSessionChanged
+	}
+	err := r.d.Routing.CloseConnections(ctx)
+	if !r.sameSession(id) {
+		return errSessionChanged
+	}
+	r.d.Hub.Publish(hub.Event{Name: hub.EventRoutingMode, Payload: map[string]any{"mode": mode, "connectionsClosed": err == nil, "sessionId": id}})
+	if err != nil {
+		return fmt.Errorf("routing mode %s applied; closing existing connections failed: %w", mode, err)
+	}
 	return nil
 }
 
 func (r *RunService) GetRoutingMode() (string, error) {
-	if !r.connected() || r.d.Routing == nil {
+	r.routingMu.Lock()
+	defer r.routingMu.Unlock()
+	id, ok := r.routingSession()
+	if !ok {
+		if r.d.Chain != nil {
+			_, _, _, info := r.d.Chain.SessionStatus()
+			if info.Unavailable {
+				return "", errNotConnected
+			}
+		}
 		return "rule", nil
+	}
+	return r.readRoutingMode(id)
+}
+
+func (r *RunService) PublishRoutingMode(id string) error {
+	r.routingMu.Lock()
+	defer r.routingMu.Unlock()
+	if !r.sameSession(id) {
+		return nil
+	}
+	mode, err := r.readRoutingMode(id)
+	if err != nil {
+		return err
+	}
+	r.d.Hub.Publish(hub.Event{Name: hub.EventRoutingMode, Payload: map[string]any{"sessionId": id, "mode": mode}})
+	return nil
+}
+
+func (r *RunService) readRoutingMode(id string) (string, error) {
+	if r.d.Routing == nil {
+		return "", errNotConnected
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	m, err := r.d.Routing.Mode(ctx)
-	if err != nil || !clashapi.ValidMode(m) {
-		return "rule", nil
+	if err != nil {
+		return "", fmt.Errorf("read routing mode: %w", err)
+	}
+	if !clashapi.ValidMode(m) {
+		return "", errors.New("invalid routing mode returned by Clash API")
+	}
+	if !r.sameSession(id) {
+		return "", errSessionChanged
 	}
 	return m, nil
 }

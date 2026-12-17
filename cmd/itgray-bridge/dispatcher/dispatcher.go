@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ type Handler func(ctx context.Context, params json.RawMessage) (any, error)
 // and the slow methods (subs.syncOne at up to 30s per fetch) must not starve
 // quick ones like rules.list.
 const maxConcurrentRequests = 32
+const maxRequestBytes = 1 << 20
 
 // Dispatcher serves JSON-RPC requests from a Reader to a Writer. Safe for
 // concurrent registration before Serve is called. Serve runs handlers
@@ -57,6 +59,42 @@ func (d *Dispatcher) Register(method string, h Handler) {
 	d.handlers[method] = h
 }
 
+type inputLine struct {
+	data        []byte
+	oversizedID json.RawMessage
+	err         error
+}
+
+func readInput(ctx context.Context, r io.Reader, lines chan<- inputLine) {
+	defer close(lines)
+	reader := bufio.NewReaderSize(r, maxRequestBytes+1)
+	for ctx.Err() == nil {
+		line, err := reader.ReadSlice('\n')
+		var input inputLine
+		if errors.Is(err, bufio.ErrBufferFull) {
+			input.oversizedID = requestIDFromPrefix(line)
+			for errors.Is(err, bufio.ErrBufferFull) && ctx.Err() == nil {
+				_, err = reader.ReadSlice('\n')
+			}
+		} else {
+			input.data = bytes.Clone(bytes.TrimSuffix(line, []byte{'\n'}))
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			input.err = err
+		}
+		if len(input.data) > 0 || input.oversizedID != nil || input.err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case lines <- input:
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 // Serve reads newline-delimited JSON-RPC requests from r and dispatches each
 // to its handler in its own goroutine, writing responses to w as they finish.
 // Returns nil on EOF, once every in-flight handler has completed and its
@@ -68,8 +106,14 @@ func (d *Dispatcher) Register(method string, h Handler) {
 // Responses are emitted in completion order, not request order — the id in
 // each Response is what pairs it with its request.
 func (d *Dispatcher) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 1 MiB max line
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if closer, ok := r.(io.Closer); ok {
+		stop := context.AfterFunc(ctx, func() { _ = closer.Close() })
+		defer stop()
+	}
+	lines := make(chan inputLine)
+	go readInput(ctx, r, lines)
 	enc := json.NewEncoder(w)
 
 	var (
@@ -82,48 +126,99 @@ func (d *Dispatcher) Serve(ctx context.Context, r io.Reader, w io.Writer) error 
 	)
 	sem := make(chan struct{}, maxConcurrentRequests)
 
-	for scanner.Scan() {
-		encMu.Lock()
-		stop := writeErr != nil
-		encMu.Unlock()
-		if stop {
+	var readErr error
+loop:
+	for ctx.Err() == nil {
+		var input inputLine
+		select {
+		case <-ctx.Done():
+			break loop
+		case next, ok := <-lines:
+			if !ok || ctx.Err() != nil {
+				break loop
+			}
+			input = next
+		}
+		if input.err != nil {
+			readErr = input.err
+			cancel()
 			break
 		}
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+		select {
+		case <-ctx.Done():
+			break loop
+		case sem <- struct{}{}:
 		}
-		// scanner reuses its buffer on the next Scan, so the handler
-		// goroutine needs its own copy of the request bytes.
-		req := make([]byte, len(line))
-		copy(req, line)
-
-		sem <- struct{}{} // backpressure once maxConcurrentRequests are busy
 		wg.Go(func() {
 			defer func() { <-sem }()
-			resp := d.handle(ctx, req)
+			var resp *Response
+			if input.oversizedID != nil {
+				resp = &Response{JSONRPC: JSONRPCVersion, ID: input.oversizedID, Error: &Error{Code: CodeInvalidRequest, Message: "request exceeds 1 MiB"}}
+			} else {
+				resp = d.handle(ctx, input.data)
+			}
 			if resp == nil { // notification — no response
 				return
 			}
 			encMu.Lock()
 			defer encMu.Unlock()
-			if writeErr != nil {
+			if writeErr != nil || ctx.Err() != nil {
 				return
 			}
 			if err := enc.Encode(resp); err != nil {
 				writeErr = err
+				cancel()
 			}
 		})
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			return ctx.Err()
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			return context.DeadlineExceeded
+		}
+	}
+	return errors.Join(writeErr, readErr)
+}
 
-	if writeErr != nil {
-		return writeErr
+func requestIDFromPrefix(line []byte) json.RawMessage {
+	unknown := json.RawMessage("null")
+	d := json.NewDecoder(bytes.NewReader(line))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return unknown
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return err
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return unknown
+		}
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil {
+			return unknown
+		}
+		if key == "id" {
+			rest := bytes.TrimSpace(line[d.InputOffset():])
+			if len(rest) == 0 || rest[0] != ',' && rest[0] != '}' {
+				return unknown
+			}
+			if raw[0] == '"' || raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9' {
+				return raw
+			}
+			return unknown
+		}
 	}
-	return nil
+	return unknown
 }
 
 func (d *Dispatcher) handle(ctx context.Context, line []byte) *Response {

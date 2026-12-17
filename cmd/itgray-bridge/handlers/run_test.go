@@ -5,7 +5,28 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestReconnectAndSwitchMode(t *testing.T) {
+	fake := &fakeRun{}
+	h := RunHandlers{Svc: fake}
+	_, err := h.Reconnect(t.Context(), json.RawMessage(`{"serverId":"demo","mode":"tun"}`))
+	require.NoError(t, err)
+	require.Equal(t, "demo", fake.gotServerID)
+	require.Equal(t, "tun", fake.gotMode)
+	_, err = h.SwitchMode(t.Context(), json.RawMessage(`{"mode":"sysproxy"}`))
+	require.NoError(t, err)
+	require.Empty(t, fake.gotServerID)
+	require.Equal(t, "sysproxy", fake.gotMode)
+	for _, bad := range []string{`{}`, `{"mode":"bad"}`, `null`, `{`} {
+		_, err = h.SwitchMode(t.Context(), json.RawMessage(bad))
+		require.Error(t, err)
+		_, err = h.Reconnect(t.Context(), json.RawMessage(bad))
+		require.Error(t, err)
+	}
+}
 
 type fakeRun struct {
 	connectErr    error
@@ -26,6 +47,9 @@ func (f *fakeRun) GetRoutingMode() (string, error) { return f.routingMode, nil }
 func (f *fakeRun) Connect(serverID, mode string) error {
 	f.gotServerID, f.gotMode = serverID, mode
 	return f.connectErr
+}
+func (f *fakeRun) Reconnect(_ context.Context, serverID, mode string) error {
+	return f.Connect(serverID, mode)
 }
 func (f *fakeRun) Disconnect() error {
 	f.disconnectCalled = true

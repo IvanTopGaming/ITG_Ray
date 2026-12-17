@@ -3,6 +3,7 @@ package vless
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,14 +18,16 @@ type Config struct {
 	Encryption string
 	Remark     string
 
-	Security         Security
-	SNI              string
-	ALPN             []string
-	Fingerprint      string
-	AllowInsecure    bool
-	RealityPublicKey string
-	RealityShortID   string
-	RealitySpiderX   string
+	Security             Security
+	SNI                  string
+	ALPN                 []string
+	Fingerprint          string
+	AllowInsecure        bool
+	PinnedPeerCertSHA256 string `json:",omitempty"`
+	VerifyPeerCertByName string `json:",omitempty"`
+	RealityPublicKey     string
+	RealityShortID       string
+	RealitySpiderX       string
 
 	Transport Transport
 
@@ -67,7 +70,10 @@ func ParseURL(raw string) (Config, error) {
 		return Config{}, fmt.Errorf("%w: invalid port %q", ErrInvalidURL, portStr)
 	}
 
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return Config{}, fmt.Errorf("%w: invalid query", ErrInvalidURL)
+	}
 	sec, ok := ParseSecurity(q.Get("security"))
 	if !ok {
 		return Config{}, fmt.Errorf("%w: unknown security %q", ErrInvalidURL, q.Get("security"))
@@ -76,24 +82,36 @@ func ParseURL(raw string) (Config, error) {
 	if !ok {
 		return Config{}, fmt.Errorf("%w: unknown transport %q", ErrInvalidURL, q.Get("type"))
 	}
+	if tr == TransportXHTTP {
+		if extra := strings.TrimSpace(q.Get("extra")); extra != "" && extra != "{}" || q.Has("sessionIDPlacement") || q.Has("sessionIDKey") {
+			return Config{}, fmt.Errorf("%w: unsupported XHTTP options", ErrIncompatible)
+		}
+	}
+	if q.Get("ech") != "" || q.Get("echConfigList") != "" || q.Get("mldsa65Verify") != "" || q.Get("pqv") != "" {
+		return Config{}, fmt.Errorf("%w: unsupported ECH or REALITY verification option", ErrIncompatible)
+	}
 
 	c := Config{
-		Address:     host,
-		Port:        uint16(portNum),
-		UUID:        u.User.Username(),
-		Flow:        q.Get("flow"),
-		Encryption:  orDefault(q.Get("encryption"), "none"),
-		Remark:      u.Fragment,
-		Security:    sec,
-		SNI:         q.Get("sni"),
-		Fingerprint: q.Get("fp"),
-		Transport:   tr,
+		Address:              host,
+		Port:                 uint16(portNum),
+		UUID:                 u.User.Username(),
+		Flow:                 q.Get("flow"),
+		Encryption:           orDefault(q.Get("encryption"), "none"),
+		Remark:               u.Fragment,
+		Security:             sec,
+		SNI:                  q.Get("sni"),
+		Fingerprint:          q.Get("fp"),
+		PinnedPeerCertSHA256: q.Get("pcs"),
+		VerifyPeerCertByName: q.Get("vcn"),
+		Transport:            tr,
 	}
 	if alpn := q.Get("alpn"); alpn != "" {
 		c.ALPN = splitCSV(alpn)
 	}
-	if v := q.Get("allowInsecure"); v == "1" || strings.EqualFold(v, "true") {
-		c.AllowInsecure = true
+	for _, k := range []string{"allowInsecure", "insecure"} {
+		if v := q.Get(k); v == "1" || strings.EqualFold(v, "true") {
+			c.AllowInsecure = true
+		}
 	}
 
 	if sec == SecurityReality {
@@ -147,6 +165,12 @@ func (c Config) URL() string { //nolint:gocritic // Config is a value type; call
 	}
 	if c.AllowInsecure {
 		q.Set("allowInsecure", "1")
+	}
+	if c.PinnedPeerCertSHA256 != "" {
+		q.Set("pcs", c.PinnedPeerCertSHA256)
+	}
+	if c.VerifyPeerCertByName != "" {
+		q.Set("vcn", c.VerifyPeerCertByName)
 	}
 	if c.Security == SecurityReality {
 		if c.RealityPublicKey != "" {
@@ -207,7 +231,7 @@ func (c Config) URL() string { //nolint:gocritic // Config is a value type; call
 	u := url.URL{
 		Scheme:   "vless",
 		User:     url.User(c.UUID),
-		Host:     fmt.Sprintf("%s:%d", c.Address, c.Port),
+		Host:     net.JoinHostPort(c.Address, strconv.Itoa(int(c.Port))),
 		RawQuery: q.Encode(),
 		Fragment: c.Remark,
 	}

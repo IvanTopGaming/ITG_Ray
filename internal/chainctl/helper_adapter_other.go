@@ -44,7 +44,7 @@ func NewCoreHelperClient() HelperClient {
 	}
 }
 
-func (h *coreHelperClient) StartChain(ctx context.Context, singboxJSON, xrayJSON []byte, mode Mode) error {
+func (h *coreHelperClient) StartChain(ctx context.Context, singboxJSON, xrayJSON []byte, mode Mode, _ SessionOptions) error {
 	if mode == ModeTUN {
 		return errTunUnsupported
 	}
@@ -135,7 +135,7 @@ func newModeRoutingHelperClient(core, daemon HelperClient) *modeRoutingHelperCli
 
 // StartChain latches the active backend from the requested mode, then
 // delegates. TUN → daemon (privileged), everything else → core (in-process).
-func (m *modeRoutingHelperClient) StartChain(ctx context.Context, sb, xr []byte, mode Mode) error {
+func (m *modeRoutingHelperClient) StartChain(ctx context.Context, sb, xr []byte, mode Mode, opts SessionOptions) error {
 	m.mu.Lock()
 	if mode == ModeTUN {
 		m.active = m.daemon
@@ -144,7 +144,7 @@ func (m *modeRoutingHelperClient) StartChain(ctx context.Context, sb, xr []byte,
 	}
 	active := m.active
 	m.mu.Unlock()
-	return active.StartChain(ctx, sb, xr, mode)
+	return active.StartChain(ctx, sb, xr, mode, opts)
 }
 
 // StopChain delegates to whichever backend StartChain latched. Nil-safe: a
@@ -164,9 +164,7 @@ func (m *modeRoutingHelperClient) StopChain(ctx context.Context) error {
 // backend whose TUN chain survives a bridge restart — so Reconcile can adopt
 // a chain that outlived the GUI (Phase B acceptance criterion 5). If the
 // daemon reports a running chain we latch it as active so subsequent
-// StopChain/status reach it (adoption). A daemon that isn't installed or
-// reachable (dial error) is reported as idle, NOT an error: a SysProxy-only
-// machine must never see a Reconcile error from the boot probe.
+// StopChain/status reach it (adoption).
 func (m *modeRoutingHelperClient) ServiceStatus(ctx context.Context) (ChainState, error) {
 	m.mu.Lock()
 	active := m.active
@@ -176,7 +174,7 @@ func (m *modeRoutingHelperClient) ServiceStatus(ctx context.Context) (ChainState
 	}
 	st, err := m.daemon.ServiceStatus(ctx)
 	if err != nil {
-		return ChainState{}, nil
+		return ChainState{}, err
 	}
 	if st.Running || st.CleanupPending {
 		m.mu.Lock()
@@ -222,5 +220,5 @@ func (m *modeRoutingHelperClient) DnsRestore(ctx context.Context) error {
 // NewRoutingHelperClient is the bridge entrypoint: SysProxy → in-process
 // core, TUN → unix-socket daemon.
 func NewRoutingHelperClient() HelperClient {
-	return newModeRoutingHelperClient(NewCoreHelperClient(), newDaemonHelperClient())
+	return newModeRoutingHelperClient(NewCoreHelperClient(), &HelperAdapter{address: "/run/itgray-helper.sock", tunName: defaultTunName})
 }

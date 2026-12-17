@@ -10,17 +10,15 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/itg-team/itg-ray/internal/hub"
+	"github.com/itg-team/itg-ray/internal/latency"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/vless"
 )
 
-// probeTimeout bounds a single TCP-connect probe. Matches the spec's
-// "TCP-connect probe (1500ms)" requirement and is small enough that even
-// a full table of 50 servers tested sequentially returns within ~75s in
-// the worst case.
 const probeTimeout = 1500 * time.Millisecond
 
 // ErrServerNotFound is returned by ToggleFavorite / TestLatency when the
@@ -41,11 +39,7 @@ type ServersDeps struct {
 	ServerStore  ServerStore
 	Hub          *hub.Hub
 	ActiveServer ActiveServerProbe // used by Remove; may be nil in tests that don't exercise Remove
-	// SubStore lets Remove tell a managed subscription server (parent sub
-	// still exists → read-only) from an orphan (parent sub deleted → shown
-	// as "manual", must be deletable). nil → orphans can't be detected, so
-	// all subscription servers stay read-only (pre-orphan-fix behavior).
-	SubStore SubStore
+	SubStore     SubStore
 
 	// StoreLock serializes read-modify-write cycles over the shared stores.
 	// main.go passes the same instance to SubsService so a subscription sync
@@ -68,16 +62,25 @@ func NewServersService(d ServersDeps) *ServersService {
 	return &ServersService{d: d}
 }
 
-// List returns every known server as a DTO. Frontend sorts/filters
-// client-side. Subscriptions list is not loaded here — the Origin column
-// shows raw SourceID; AppService.GetSnapshot is the canonical place where
-// origins get resolved to display names.
 func (s *ServersService) List() ([]hub.ServerView, error) {
+	release, err := s.d.StoreLock.acquire(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	servers, err := s.d.ServerStore.Load()
 	if err != nil {
 		return nil, fmt.Errorf("server.Load: %w", err)
 	}
-	return toServerViews(servers, nil), nil
+	var origins map[string]string
+	if s.d.SubStore != nil {
+		subs, err := s.d.SubStore.Load()
+		if err != nil {
+			return nil, fmt.Errorf("sub.Load: %w", err)
+		}
+		origins = subOriginByID(subs)
+	}
+	return toServerViews(servers, origins), nil
 }
 
 // ToggleFavorite flips the favorite flag for the given server id and
@@ -86,8 +89,11 @@ func (s *ServersService) List() ([]hub.ServerView, error) {
 // a subscription sync) can't lose an update in the load → mutate window.
 func (s *ServersService) ToggleFavorite(id string) error {
 	if err := func() error {
-		s.d.StoreLock.Lock()
-		defer s.d.StoreLock.Unlock()
+		release, err := s.d.StoreLock.acquire(context.Background())
+		if err != nil {
+			return err
+		}
+		defer release()
 		list, err := s.d.ServerStore.Load()
 		if err != nil {
 			return fmt.Errorf("server.Load: %w", err)
@@ -117,20 +123,23 @@ func (s *ServersService) ToggleFavorite(id string) error {
 	return nil
 }
 
-// TestLatency probes one server (id != "") or every server (id == "")
-// sequentially with a 1.5s TCP-connect timeout. Updated latencies are
-// persisted back to the store and the aggregated result list is published
-// on the hub as hub.EventProbeResult. Sequential probing is a deliberate
-// simplification for C.T5 — concurrent fan-out can be added later if it
-// becomes a UX problem.
-//
-// The Wails binding signature drops ctx (Wails v2.11 does not auto-inject
-// it for service methods); a fresh context.Background() is used internally
-// for the dialer. The probe loop therefore cannot be cancelled mid-flight
-// — accepted tradeoff: each probe is bounded by probeTimeout (1.5s).
 func (s *ServersService) TestLatency(id string) error {
-	ctx := context.Background()
+	return s.TestLatencyContext(context.Background(), id)
+}
+
+func (s *ServersService) TestLatencyContext(ctx context.Context, id string) error {
+	return s.testLatency(ctx, id, latency.TCPConnect)
+}
+
+type latencyProbe func(context.Context, string, time.Duration) (time.Duration, error)
+
+func (s *ServersService) testLatency(ctx context.Context, id string, probe latencyProbe) error {
+	unlock, err := s.d.StoreLock.acquire(ctx)
+	if err != nil {
+		return err
+	}
 	list, err := s.d.ServerStore.Load()
+	unlock()
 	if err != nil {
 		return fmt.Errorf("server.Load: %w", err)
 	}
@@ -154,17 +163,24 @@ func (s *ServersService) TestLatency(id string) error {
 	// Probing runs outside the store lock: a full sweep costs up to
 	// probeTimeout per unreachable server, and holding the lock for that
 	// would stall every subscription sync and server edit behind it.
-	results := make([]map[string]any, 0, len(targets))
-	latencyByID := make(map[string]int, len(targets))
-	for _, i := range targets {
-		r := probeOne(ctx, &list[i])
-		results = append(results, r)
-		if _, hadError := r["error"]; hadError {
-			continue
+	results := make([]map[string]any, len(targets))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+queue:
+	for j, i := range targets {
+		select {
+		case <-ctx.Done():
+			break queue
+		case sem <- struct{}{}:
 		}
-		if ms, ok := r["latencyMs"].(int); ok {
-			latencyByID[list[i].ID] = ms
-		}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			results[j] = probeOne(ctx, &list[i], probe)
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Persist updated latencies against a fresh read: the list loaded before
@@ -172,17 +188,39 @@ func (s *ServersService) TestLatency(id string) error {
 	// whatever a concurrent sync or edit persisted meanwhile. Latencies are
 	// applied by id rather than by index for the same reason.
 	if err := func() error {
-		s.d.StoreLock.Lock()
-		defer s.d.StoreLock.Unlock()
+		release, err := s.d.StoreLock.acquire(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
 		current, lerr := s.d.ServerStore.Load()
 		if lerr != nil {
 			return fmt.Errorf("server.Load: %w", lerr)
 		}
+		index := make(map[string]int, len(current))
 		for i := range current {
-			if ms, ok := latencyByID[current[i].ID]; ok {
-				latency := ms
-				current[i].LatencyMS = &latency
+			index[current[i].ID] = i
+		}
+		valid := results[:0]
+		for j, idx := range targets {
+			prev := &list[idx]
+			i, ok := index[prev.ID]
+			if !ok || !current[i].SameEndpoint(prev) {
+				continue
 			}
+			current[i].LatencyMS = nil
+			r := results[j]
+			if ms, ok := r["latencyMs"].(int); ok && r["error"] == nil {
+				current[i].LatencyMS = &ms
+			}
+			valid = append(valid, r)
+		}
+		results = valid
+		if len(results) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if serr := s.d.ServerStore.Save(current); serr != nil {
 			return fmt.Errorf("server.Save: %w", serr)
@@ -214,16 +252,13 @@ func (s *ServersService) TestLatency(id string) error {
 // Sub-millisecond RTTs (localhost / LAN) are floored at 1ms so the on-disk
 // LatencyMS sentinel "0 = never probed" stays meaningful and the frontend's
 // LatencyBadge does not render an em-dash for a healthy server.
-func probeOne(ctx context.Context, t *server.Server) map[string]any {
+func probeOne(ctx context.Context, t *server.Server, probe latencyProbe) map[string]any {
 	addr := net.JoinHostPort(t.Vless.Address, strconv.Itoa(int(t.Vless.Port)))
-	dialer := &net.Dialer{Timeout: probeTimeout}
-	start := time.Now()
-	c, err := dialer.DialContext(ctx, "tcp", addr)
+	elapsed, err := probe(ctx, addr, probeTimeout)
 	if err != nil {
 		return map[string]any{"id": t.ID, "latencyMs": 0, "error": err.Error()}
 	}
-	_ = c.Close()
-	ms := max(int(time.Since(start).Milliseconds()), 1)
+	ms := max(int(elapsed.Milliseconds()), 1)
 	return map[string]any{
 		"id":        t.ID,
 		"latencyMs": ms,
@@ -286,8 +321,11 @@ func (s *ServersService) Add(rawURI, name string) (hub.ServerView, error) {
 	}
 
 	if err := func() error {
-		s.d.StoreLock.Lock()
-		defer s.d.StoreLock.Unlock()
+		release, err := s.d.StoreLock.acquire(context.Background())
+		if err != nil {
+			return err
+		}
+		defer release()
 		list, lerr := s.d.ServerStore.Load()
 		if lerr != nil {
 			return fmt.Errorf("server.Load: %w", lerr)
@@ -310,8 +348,11 @@ func (s *ServersService) Add(rawURI, name string) (hub.ServerView, error) {
 //   - id == active session id                 (disconnect first)
 func (s *ServersService) Remove(id string) error {
 	if err := func() error {
-		s.d.StoreLock.Lock()
-		defer s.d.StoreLock.Unlock()
+		release, err := s.d.StoreLock.acquire(context.Background())
+		if err != nil {
+			return err
+		}
+		defer release()
 
 		list, err := s.d.ServerStore.Load()
 		if err != nil {
@@ -393,8 +434,11 @@ func (s *ServersService) Edit(id, rawURI, name string) (hub.ServerView, bool, er
 		vlessChanged bool
 	)
 	if err := func() error {
-		s.d.StoreLock.Lock()
-		defer s.d.StoreLock.Unlock()
+		release, err := s.d.StoreLock.acquire(context.Background())
+		if err != nil {
+			return err
+		}
+		defer release()
 
 		list, err := s.d.ServerStore.Load()
 		if err != nil {
@@ -416,6 +460,9 @@ func (s *ServersService) Edit(id, rawURI, name string) (hub.ServerView, bool, er
 
 		oldVless := list[idx].Vless
 		vlessChanged = !reflect.DeepEqual(oldVless, cfg)
+		if oldVless.Address != cfg.Address || oldVless.Port != cfg.Port {
+			list[idx].LatencyMS = nil
+		}
 
 		displayName := name
 		if displayName == "" {

@@ -2,13 +2,21 @@ package geo
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/datastore"
 )
 
 type Source struct {
@@ -23,8 +31,17 @@ const (
 
 	DefaultSagerNetBase = "https://raw.githubusercontent.com/SagerNet"
 
-	fetchTimeout = 3 * time.Minute
+	fetchTimeout    = 3 * time.Minute
+	maxArchiveBytes = 256 << 20
+	maxFileBytes    = 64 << 20
+	maxBatchBytes   = 256 << 20
 )
+
+var validTag = regexp.MustCompile(`^(geoip|geosite)-[a-zA-Z0-9_@.!+-]{1,190}$`)
+
+func ValidTag(tag string) bool {
+	return validTag.MatchString(tag) && !strings.Contains(tag, "..")
+}
 
 // BaseTags is the default geo rule-set collection "Update Databases" always
 // fetches, independent of the user's routing rules. RU-focused to match the
@@ -67,40 +84,52 @@ func sourceNames(tag string) []string {
 	return []string{tag}
 }
 
-func presetDir(preset string) string {
-	switch preset {
-	case PresetRunetfreedom, PresetSagerNet, PresetCustom:
-		return preset
-	default:
-		return PresetRunetfreedom
+func readIndex(root *os.Root) (map[string]string, error) {
+	var index map[string]string
+	raw, err := root.ReadFile("current.json")
+	if err != nil {
+		return nil, err
 	}
+	if err := json.Unmarshal(raw, &index); err != nil {
+		return nil, err
+	}
+	return index, nil
 }
 
-func (m *Manager) cachePath(preset, tag string) string {
-	return filepath.Join(m.DataDir, "geo", presetDir(preset), tag+".srs")
+func verifiedSize(ctx context.Context, root *os.Root, sum string) (int64, bool) {
+	if len(sum) != 64 || ctx.Err() != nil {
+		return 0, false
+	}
+	if _, err := hex.DecodeString(sum); err != nil {
+		return 0, false
+	}
+	f, err := root.Open(sum + ".srs")
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	n, err := copyLimited(ctx, h, f, maxFileBytes, nil)
+	return n, err == nil && n > 0 && hex.EncodeToString(h.Sum(nil)) == sum
 }
 
-func (m *Manager) cached(preset, tag string) (string, bool) {
-	p := m.cachePath(preset, tag)
-	if st, err := os.Stat(p); err == nil && st.Size() > 0 {
-		return p, true
+func readSnapshot(ctx context.Context, root *os.Root, tags []string) map[string]string {
+	index, err := readIndex(root)
+	if err != nil {
+		return nil
 	}
-	return "", false
-}
-
-func (m *Manager) writeCache(preset, tag string, data []byte) (string, error) {
-	p := m.cachePath(preset, tag)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil { //nolint:gosec // geo cache is non-secret data
-		return "", err
+	out := make(map[string]string, len(tags))
+	var total int64
+	for _, tag := range tags {
+		sum := index[tag]
+		n, ok := verifiedSize(ctx, root, sum)
+		total += n
+		if !ok || total > maxBatchBytes {
+			return nil
+		}
+		out[tag] = filepath.Join(root.Name(), sum+".srs")
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil { //nolint:gosec // geo cache is non-secret data
-		return "", err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		return "", err
-	}
-	return p, nil
+	return out
 }
 
 func (m *Manager) Resolve(ctx context.Context, src Source, tags []string) (map[string]string, error) {
@@ -118,31 +147,133 @@ func (m *Manager) fetch(ctx context.Context, src Source, tags []string, force bo
 	}
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
+	if len(tags) > 4096 {
+		return nil, errors.New("geo: too many rule sets")
+	}
+	seen := map[string]bool{}
+	unique := make([]string, 0, len(tags))
 	for _, tag := range tags {
-		if strings.ContainsAny(tag, `/\`) || strings.Contains(tag, "..") {
+		if !ValidTag(tag) {
 			return nil, fmt.Errorf("geo: invalid tag %q", tag)
 		}
-	}
-	slog.Info("geo: refresh start", slog.String("scope", "geo"), slog.String("preset", src.Preset), slog.Int("tags", len(tags)))
-	var out map[string]string
-	var err error
-	switch src.Preset {
-	case PresetRunetfreedom:
-		out, err = m.fetchRunetfreedom(ctx, tags, force)
-	case PresetSagerNet:
-		out, err = m.fetchDirect(ctx, PresetSagerNet, DefaultSagerNetBase, tags, force)
-	case PresetCustom:
-		if src.CustomURL == "" {
-			return nil, fmt.Errorf("geo: custom source selected but customURL is empty")
+		if !seen[tag] {
+			unique = append(unique, tag)
+			seen[tag] = true
 		}
-		out, err = m.fetchDirect(ctx, PresetCustom, src.CustomURL, tags, force)
-	default:
-		out, err = m.fetchRunetfreedom(ctx, tags, force)
 	}
+	tags = unique
+	dir, base, err := m.sourceDir(src)
 	if err != nil {
-		slog.Error("geo: refresh failed", slog.String("scope", "geo"), slog.String("preset", src.Preset), slog.String("err", err.Error()))
 		return nil, err
 	}
-	slog.Info("geo: refresh done", slog.String("scope", "geo"), slog.Int("ok", len(out)), slog.Int("total", len(tags)))
+	return m.download(ctx, dir, base, tags, force)
+}
+
+func (m *Manager) sourceDir(src Source) (string, string, error) {
+	preset, base := PresetRunetfreedom, ""
+	switch src.Preset {
+	case PresetSagerNet:
+		preset, base = PresetSagerNet, DefaultSagerNetBase
+	case PresetCustom:
+		base = strings.TrimRight(src.CustomURL, "/")
+		u, err := url.Parse(base)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.RawQuery != "" || u.Fragment != "" {
+			return "", "", errors.New("geo: invalid custom source URL")
+		}
+		preset = filepath.Join(PresetCustom, fmt.Sprintf("%x", sha256.Sum256([]byte(base))))
+	case PresetRunetfreedom, "":
+	default:
+		return "", "", errors.New("geo: unknown source preset")
+	}
+	return filepath.Join(m.DataDir, "geo", preset), base, nil
+}
+
+func (m *Manager) CurrentPaths(src Source, tags []string) (map[string]string, error) {
+	out := make(map[string]string, len(tags))
+	if len(tags) == 0 {
+		return out, nil
+	}
+	dir, _, err := m.sourceDir(src)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	index, err := readIndex(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, tag := range tags {
+		sum := index[tag]
+		if _, err := hex.DecodeString(sum); len(sum) != 64 || err != nil {
+			return nil, fmt.Errorf("geo: missing or invalid checksum for %s", tag)
+		}
+		out[tag] = filepath.Join(dir, sum+".srs")
+	}
+	return out, nil
+}
+
+func (m *Manager) download(ctx context.Context, dir, base string, tags []string, force bool) (map[string]string, error) {
+	release, err := datastore.LockSource(ctx, dir, "geo")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	if !force {
+		if cached := readSnapshot(ctx, root, tags); cached != nil {
+			m.report(int64(len(tags)), int64(len(tags)))
+			return cached, nil
+		}
+	}
+	stage, err := os.MkdirTemp(dir, ".download-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(stage) }()
+	dest, err := root.OpenRoot(filepath.Base(stage))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dest.Close() }()
+	batch := &downloadBatch{stage: dest, remaining: maxBatchBytes, index: make(map[string]string)}
+	if base == "" {
+		err = m.fetchRunetfreedom(ctx, batch, tags)
+	} else {
+		err = m.fetchDirect(ctx, batch, base, tags)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(tags))
+	for _, tag := range tags {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sum := batch.index[tag]
+		if _, ok := verifiedSize(ctx, root, sum); !ok {
+			if err := root.Rename(filepath.Join(filepath.Base(stage), tag+".srs"), sum+".srs"); err != nil {
+				return nil, err
+			}
+		}
+		out[tag] = filepath.Join(dir, sum+".srs")
+	}
+	raw, err := json.Marshal(batch.index)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := config.WriteAtomic(filepath.Join(dir, "current.json"), raw, 0600); err != nil {
+		return nil, err
+	}
 	return out, nil
 }

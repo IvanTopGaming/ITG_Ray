@@ -11,14 +11,21 @@ const MaxFrame = 1 << 20 // 1 MiB
 
 // WriteFrame writes a length-prefixed body to w.
 func WriteFrame(w io.Writer, body []byte) error {
+	if len(body) > MaxFrame {
+		return fmt.Errorf("frame too large: %d > %d", len(body), MaxFrame)
+	}
 	var hdr [4]byte
 	//nolint:gosec // len(body) fits in uint32: bodies this large cannot be allocated on supported platforms
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(body)))
-	if _, err := w.Write(hdr[:]); err != nil {
+	if n, err := w.Write(hdr[:]); err != nil {
 		return err
+	} else if n != len(hdr) {
+		return io.ErrShortWrite
 	}
-	if _, err := w.Write(body); err != nil {
+	if n, err := w.Write(body); err != nil {
 		return err
+	} else if n != len(body) {
+		return io.ErrShortWrite
 	}
 	return nil
 }
@@ -30,8 +37,8 @@ func ReadFrame(r io.Reader, maxBytes int) ([]byte, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
-	n := int(binary.BigEndian.Uint32(hdr[:]))
-	if n > maxBytes {
+	n := binary.BigEndian.Uint32(hdr[:])
+	if int64(n) > int64(maxBytes) {
 		return nil, fmt.Errorf("frame too large: %d > %d", n, maxBytes)
 	}
 	buf := make([]byte, n)

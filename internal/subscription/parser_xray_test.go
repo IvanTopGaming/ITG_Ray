@@ -10,7 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const xrayRealityOutbound = `{"protocol":"vless","tag":"proxy-a","settings":{"vnext":[{"address":"a.example","port":443,"users":[{"id":"user-a","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"raw","security":"reality","realitySettings":{"serverName":"cover.example","fingerprint":"chrome","password":"public-key","shortId":"abcd","spiderX":"/hello"}}}`
+const demoKey = "6_rb2oEmDjmMrOrPzozWY2DTl3_rgHG4kNRHAFYBSQ8"
+const xrayRealityOutbound = `{"protocol":"vless","tag":"proxy-a","settings":{"vnext":[{"address":"a.example","port":443,"users":[{"id":"user-a","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"raw","security":"reality","realitySettings":{"serverName":"cover.example","fingerprint":"chrome","password":"` + demoKey + `","shortId":"abcd","spiderX":"/hello"}}}`
 
 func TestParse_XrayReality(t *testing.T) {
 	r, err := Parse(`{"remarks":"Alpha","outbounds":[` + xrayRealityOutbound + `,{"protocol":"freedom"},{"protocol":"blackhole"},{"protocol":"dns"}]}`)
@@ -18,7 +19,7 @@ func TestParse_XrayReality(t *testing.T) {
 	require.Len(t, r.Configs, 1)
 	require.Empty(t, r.Skipped)
 	require.Zero(t, r.Invalid)
-	require.Equal(t, vless.Config{Address: "a.example", Port: 443, UUID: "user-a", Encryption: "none", Flow: "xtls-rprx-vision", Remark: "Alpha", Transport: vless.TransportTCP, Security: vless.SecurityReality, SNI: "cover.example", Fingerprint: "chrome", RealityPublicKey: "public-key", RealityShortID: "abcd", RealitySpiderX: "/hello"}, r.Configs[0])
+	require.Equal(t, vless.Config{Address: "a.example", Port: 443, UUID: "user-a", Encryption: "none", Flow: "xtls-rprx-vision", Remark: "Alpha", Transport: vless.TransportTCP, Security: vless.SecurityReality, SNI: "cover.example", Fingerprint: "chrome", RealityPublicKey: demoKey, RealityShortID: "abcd", RealitySpiderX: "/hello"}, r.Configs[0])
 }
 
 func TestParse_XrayArrayAndBalancerDeduplicateNodes(t *testing.T) {
@@ -44,8 +45,9 @@ func TestParse_XrayTransports(t *testing.T) {
 	}{
 		{"grpc", `{"network":"grpc","grpcSettings":{"serviceName":"service","multiMode":true}}`, vless.Config{Transport: vless.TransportGRPC, GRPCServiceName: "service", GRPCMode: "multi"}},
 		{"httpupgrade", `{"network":"httpupgrade","httpupgradeSettings":{"path":"/upgrade","host":"front.example"}}`, vless.Config{Transport: vless.TransportHTTPUpgrade, Path: "/upgrade", WSHost: "front.example"}},
-		{"xhttp", `{"network":"xhttp","xhttpSettings":{"path":"/x","mode":"auto","host":"front.example","extra":{"path":"/effective","mode":"packet-up","xmux":{"maxConcurrency":8}}}}`, vless.Config{Transport: vless.TransportXHTTP, Path: "/x", XHTTPMode: "auto", WSHost: "front.example"}},
-		{"kcp", `{"network":"kcp","kcpSettings":{"seed":"seed","header":{"type":"srtp"}}}`, vless.Config{Transport: vless.TransportMKCP, Seed: "seed", HeaderType: "srtp"}},
+		{"xhttp", `{"network":"xhttp","xhttpSettings":{"path":"/x","mode":"auto","host":"front.example","extra":{"path":"/effective","mode":"packet-up"}}}`, vless.Config{Transport: vless.TransportXHTTP, Path: "/x", XHTTPMode: "auto", WSHost: "front.example"}},
+		{"kcp", `{"network":"kcp"}`, vless.Config{Transport: vless.TransportMKCP}},
+		{"method", `{"method":"ws","network":"tcp","wsSettings":{"path":"/ws"}}`, vless.Config{Transport: vless.TransportWS, Path: "/ws"}},
 		{"ws headers", `{"network":"ws","wsSettings":{"path":"/socket","headers":{"Host":"front.example"}}}`, vless.Config{Transport: vless.TransportWS, Path: "/socket", WSHost: "front.example"}},
 		{"tcp header", `{"network":"tcp","tcpSettings":{"header":{"type":"http"}}}`, vless.Config{Transport: vless.TransportTCP, HeaderType: "http"}},
 	}
@@ -141,7 +143,14 @@ func TestParse_XrayUnsupportedStreamOptions(t *testing.T) {
 		`{"network":"grpc","grpcSettings":{"authority":"front.example"}}`,
 		`{"network":"tcp","rawSettings":{"header":{"request":{"path":["/custom"]}}}}`,
 		`{"network":"xhttp","xhttpSettings":{"sessionPlacement":"header","sessionKey":"X-Session"}}`,
+		`{"network":"xhttp","xhttpSettings":{"sessionIDPlacement":"header","sessionIDKey":"X-Session"}}`,
+		`{"network":"xhttp","xhttpSettings":{"extra":{"sessionIDKey":"X-Session"}}}`,
 		`{"network":"xhttp","xhttpSettings":{"extra":{"seqPlacement":"header","uplinkDataPlacement":"cookie"}}}`,
+		`{"network":"xhttp","xhttpSettings":{"extra":{"xmux":{"maxConcurrency":8}}}}`,
+		`{"network":"xhttp","xhttpSettings":{"sessionIDLength":"6-8"}}`,
+		`{"network":"xhttp","xhttpSettings":{"xPaddingBytes":"2-8"}}`,
+		`{"network":"xhttp","xhttpSettings":{"extra":{"h2Params":{"settings":[]}}}}`,
+		`{"network":"xhttp","xhttpSettings":{"uplinkChunkSize":512}}`,
 	} {
 		t.Run(stream, func(t *testing.T) {
 			r, err := Parse(`{"outbounds":[{"protocol":"vless","settings":{"address":"node.example","port":443,"id":"u"},"streamSettings":` + stream + `}]}`)

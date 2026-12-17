@@ -32,7 +32,7 @@ func TestModeRoutingHelperClient_ConcurrentStartChain_NoRace(t *testing.T) {
 			if i%2 == 0 {
 				mode = ModeTUN
 			}
-			_ = m.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), mode)
+			_ = m.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), mode, SessionOptions{})
 		}(i)
 		go func() {
 			defer wg.Done()

@@ -44,7 +44,7 @@ func newTestClient(r *fakeRunner, s *fakeStats) *coreHelperClient {
 func TestCoreHelper_StartChainRejectsTUN(t *testing.T) {
 	r := &fakeRunner{}
 	c := newTestClient(r, &fakeStats{})
-	err := c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeTUN)
+	err := c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeTUN, SessionOptions{})
 	if err == nil {
 		t.Fatal("expected error for TUN mode, got nil")
 	}
@@ -58,7 +58,7 @@ func TestCoreHelper_StartStopLifecycle(t *testing.T) {
 	s := &fakeStats{up: 100, down: 200}
 	c := newTestClient(r, s)
 
-	if err := c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy); err != nil {
+	if err := c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy, SessionOptions{}); err != nil {
 		t.Fatalf("StartChain: %v", err)
 	}
 	if !r.started {
@@ -69,7 +69,7 @@ func TestCoreHelper_StartStopLifecycle(t *testing.T) {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 
-	if err := c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy); err == nil {
+	if err := c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy, SessionOptions{}); err == nil {
 		t.Fatal("double StartChain should error")
 	}
 
@@ -96,7 +96,7 @@ func TestCoreHelper_StatusCounterErrorIsZero(t *testing.T) {
 	r := &fakeRunner{}
 	s := &fakeStats{err: errors.New("dial fail")}
 	c := newTestClient(r, s)
-	_ = c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy)
+	_ = c.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy, SessionOptions{})
 	st, err := c.ServiceStatus(context.Background())
 	if err != nil {
 		t.Fatalf("ServiceStatus must not fail on counter error: %v", err)

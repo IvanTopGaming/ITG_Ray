@@ -1,9 +1,12 @@
 package bindings
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +17,76 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestLatencySweepBoundedAndAppliesOnlyCurrentEndpoints(t *testing.T) {
+	for _, cancelSweep := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "servers.json")
+		list := make([]server.Server, 48)
+		prev := 15
+		for i := range list {
+			list[i] = server.Server{ID: fmt.Sprint(i), Vless: vless.Config{Address: "demo.example", Port: uint16(i + 1)}, LatencyMS: &prev}
+		}
+		seedServers(t, path, list)
+		h := hub.New()
+		t.Cleanup(h.Close)
+		events := h.Subscribe(4)
+		svc := NewServersService(ServersDeps{ServerStore: fileServerStore{path: path}, Hub: h})
+		started := make(chan struct{}, len(list))
+		release := make(chan struct{})
+		var active, maxActive atomic.Int32
+		probe := func(ctx context.Context, addr string, _ time.Duration) (time.Duration, error) {
+			n := active.Add(1)
+			defer active.Add(-1)
+			for old := maxActive.Load(); old < n && !maxActive.CompareAndSwap(old, n); old = maxActive.Load() {
+			}
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-release:
+			}
+			if addr == "demo.example:2" {
+				return 0, errors.New("unavailable")
+			}
+			return 25 * time.Millisecond, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() { done <- svc.testLatency(ctx, "", probe) }()
+		for range 16 {
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("probe batch did not start")
+			}
+		}
+		list[0].Vless.Port = 443
+		seedServers(t, path, list)
+		if cancelSweep {
+			cancel()
+		} else {
+			close(release)
+		}
+		err := <-done
+		require.EqualValues(t, 16, maxActive.Load())
+		current, loadErr := server.Load(path)
+		require.NoError(t, loadErr)
+		if cancelSweep {
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, list, current)
+			require.Empty(t, events)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, list[0], current[0])
+		require.Nil(t, current[1].LatencyMS)
+		require.Equal(t, 25, *current[2].LatencyMS)
+		results := (<-events).Payload["results"].([]map[string]any)
+		require.Len(t, results, len(list)-1)
+		require.Equal(t, "1", results[0]["id"])
+	}
+}
 
 // seedServers writes a servers.json fixture via the package-level
 // server.Save free function. The bindings package shares fileServerStore
@@ -253,15 +326,10 @@ func TestValidateServerURIRejectsIncompatible(t *testing.T) {
 	}
 }
 
-func TestValidateServerURISanitizesFlow(t *testing.T) {
+func TestValidateServerURIRejectsWrongFlow(t *testing.T) {
 	uri := "vless://u@example.com:443?type=ws&security=tls&sni=a.com&flow=xtls-rprx-vision"
-	cfg, err := validateServerURI(uri)
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-	if cfg.Flow != "" {
-		t.Fatalf("flow should be dropped, got %q", cfg.Flow)
-	}
+	_, err := validateServerURI(uri)
+	require.ErrorContains(t, err, "flow")
 }
 
 // fakeActiveProbe is a minimal ActiveServerProbe used in Remove tests.
@@ -479,8 +547,7 @@ func TestServersService_Edit_PreservesUserFlags(t *testing.T) {
 	loaded, _ := store.Load()
 	require.True(t, loaded[0].Favorite)
 	require.Equal(t, []string{"home"}, loaded[0].Tags)
-	require.NotNil(t, loaded[0].LatencyMS)
-	require.Equal(t, 42, *loaded[0].LatencyMS)
+	require.Nil(t, loaded[0].LatencyMS)
 }
 
 func TestServersService_Edit_NotFound(t *testing.T) {

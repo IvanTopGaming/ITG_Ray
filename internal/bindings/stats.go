@@ -146,9 +146,7 @@ func (s *StatsService) Connections() (hub.StatsConnections, error) {
 
 func (s *StatsService) Clear() error {
 	if s.d.Collector != nil {
-		if err := s.d.Collector.Flush(); err != nil {
-			return err
-		}
+		return s.d.Collector.Clear()
 	}
 	return s.d.Store.Clear()
 }

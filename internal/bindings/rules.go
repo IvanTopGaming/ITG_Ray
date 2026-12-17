@@ -5,14 +5,18 @@
 package bindings
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/routebind"
 	"github.com/itg-team/itg-ray/internal/rules"
@@ -53,17 +57,40 @@ func NewRulesService(d RulesDeps) *RulesService {
 	return &RulesService{store: d.Store, hub: d.Hub, issues: d.Issues, serversPath: d.ServersPath}
 }
 
-// List returns the persisted rules model projected onto the wire shape.
-// rules.Store.Load returns the canonical default when rules.json is
-// missing or corrupt, so callers can rely on a populated view even on
-// first run.
+func (s *RulesService) acquire() (func(), error) {
+	release, err := datastore.Acquire(context.Background(), filepath.Dir(s.store.Path()))
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	return func() { s.mu.Unlock(); release() }, nil
+}
+
+func (s *RulesService) Rebind(servers []server.Server) (bool, error) {
+	release, err := s.acquire()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	if s.serversPath != "" {
+		servers, err = server.Load(s.serversPath)
+		if err != nil {
+			return false, err
+		}
+	}
+	return routebind.Apply(s.store, servers)
+}
+
 func (s *RulesService) List() (hub.RulesView, error) {
 	// s.mu serializes List against in-flight mutations from T6/T7 so the
 	// renderer always sees a complete post-mutation snapshot rather than
 	// a Load racing a Save mid-flight. Store has its own mu for torn-read
 	// safety; this one is about caller-visible consistency.
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return hub.RulesView{}, err
+	}
+	defer release()
 	m, err := s.store.Load()
 	if err != nil {
 		return hub.RulesView{}, err
@@ -144,8 +171,11 @@ func (s *RulesService) GroupAdd(name string) (string, error) {
 	if strings.TrimSpace(name) == "" {
 		return "", errors.New("group name cannot be empty")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	m, err := s.store.Load()
 	if err != nil {
 		return "", err
@@ -165,8 +195,11 @@ func (s *RulesService) GroupAdd(name string) (string, error) {
 // "safety" id and any group with Locked=true are rejected before Load
 // so we never half-mutate the model.
 func (s *RulesService) GroupEdit(id, name string, enabled bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if id == "safety" {
 		return errLockedGroup
 	}
@@ -197,8 +230,11 @@ func (s *RulesService) GroupEdit(id, name string, enabled bool) error {
 // GroupRemove deletes a non-locked group by id. Same guard as
 // GroupEdit: literal "safety" plus any Locked group are rejected.
 func (s *RulesService) GroupRemove(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if id == "safety" {
 		return errLockedGroup
 	}
@@ -247,8 +283,11 @@ func (s *RulesService) RuleAdd(groupID string, r rules.Rule) (string, error) {
 }
 
 func (s *RulesService) RuleInsert(groupID string, r rules.Rule, beforeID string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if groupID == "safety" {
 		return "", errLockedGroup
 	}
@@ -289,8 +328,11 @@ func (s *RulesService) RuleInsert(groupID string, r rules.Rule, beforeID string)
 // non-locked groups. Returns an error if the rule lives in a locked
 // group or the new shape fails Validate.
 func (s *RulesService) RuleEdit(r rules.Rule) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := r.Validate(); err != nil {
 		return err
 	}
@@ -316,8 +358,11 @@ func (s *RulesService) RuleEdit(r rules.Rule) error {
 
 // RuleRemove deletes a non-locked rule by id.
 func (s *RulesService) RuleRemove(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	m, err := s.store.Load()
 	if err != nil {
 		return err
@@ -339,8 +384,11 @@ func (s *RulesService) RuleRemove(id string) error {
 
 // RuleToggle flips a non-locked rule's enabled flag.
 func (s *RulesService) RuleToggle(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	m, err := s.store.Load()
 	if err != nil {
 		return err
@@ -363,8 +411,11 @@ func (s *RulesService) RuleToggle(id string) error {
 // RuleMove relocates a non-locked rule to another non-locked group,
 // appending at the end of the destination.
 func (s *RulesService) RuleMove(id, toGroupID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if toGroupID == "safety" {
 		return errLockedGroup
 	}
@@ -413,8 +464,11 @@ func findRule(m rules.Model, id string) (groupIdx, ruleIdx int) {
 // verbatim but cannot change it. Use this for drag-reorder events
 // that touch many positions at once.
 func (s *RulesService) ReplaceAll(next rules.Model) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	for gi := range next.Groups {
 		for ri := range next.Groups[gi].Rules {
 			if err := next.Groups[gi].Rules[ri].Validate(); err != nil {
@@ -426,10 +480,10 @@ func (s *RulesService) ReplaceAll(next rules.Model) error {
 	if err != nil {
 		return err
 	}
+	next = keepStoredSourceGroups(cur, next)
 	if err := guardSafetyUnchanged(cur, next); err != nil {
 		return err
 	}
-	next = keepStoredSourceGroups(cur, next)
 	if err := s.store.Save(next); err != nil {
 		return err
 	}
@@ -442,32 +496,12 @@ func (s *RulesService) ReplaceAll(next rules.Model) error {
 // rendering layer never edits Safety, so any divergence here is a
 // bug or a malicious client.
 func guardSafetyUnchanged(cur, next rules.Model) error {
-	var curSafety, nextSafety *rules.Group
-	for i := range cur.Groups {
-		if cur.Groups[i].ID == "safety" {
-			curSafety = &cur.Groups[i]
-		}
-	}
-	for i := range next.Groups {
-		if next.Groups[i].ID == "safety" {
-			nextSafety = &next.Groups[i]
-		}
-	}
-	if curSafety == nil {
-		return nil // store had no safety group; nothing to guard
-	}
-	if nextSafety == nil {
+	current, proposed := indexOfGroup(cur, "safety"), indexOfGroup(next, "safety")
+	if current != proposed {
 		return errLockedGroup
 	}
-	if nextSafety.Name != curSafety.Name ||
-		nextSafety.Enabled != curSafety.Enabled ||
-		len(nextSafety.Rules) != len(curSafety.Rules) {
+	if current >= 0 && !reflect.DeepEqual(cur.Groups[current], next.Groups[current]) {
 		return errLockedGroup
-	}
-	for i := range curSafety.Rules {
-		if curSafety.Rules[i].ID != nextSafety.Rules[i].ID {
-			return errLockedGroup
-		}
 	}
 	return nil
 }
@@ -504,14 +538,17 @@ func (s *RulesService) ImportApply(link string) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	m, err := s.store.Load()
 	if err != nil {
 		return err
 	}
 	for _, g := range p.Groups {
-		ng := rules.Group{ID: newID("g"), Name: g.Name, Enabled: true}
+		ng := rules.Group{ID: newID("g"), Name: g.Name, Enabled: g.Enabled}
 		for _, r := range g.Rules {
 			r.ID = newID("r")
 			if err := r.Validate(); err != nil {
@@ -532,8 +569,11 @@ func (s *RulesService) ExportGroup(groupID string) (string, error) {
 	if groupID == "safety" {
 		return "", errLockedGroup
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	m, err := s.store.Load()
 	if err != nil {
 		return "", err

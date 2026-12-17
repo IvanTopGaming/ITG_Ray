@@ -24,11 +24,36 @@ type Binding struct {
 
 func Resolve(m rules.Model, servers []server.Server) (rules.Model, map[string]Binding) {
 	byID := make(map[string]*server.Server, len(servers))
+	type key struct{ source, name string }
+	byName := make(map[key]*server.Server, len(servers)*2)
+	index := func(k key, s *server.Server) {
+		if _, exists := byName[k]; exists {
+			byName[k] = nil
+		} else {
+			byName[k] = s
+		}
+	}
 	for i := range servers {
-		byID[servers[i].ID] = &servers[i]
+		s := &servers[i]
+		byID[s.ID] = s
+		if s.Name != "" {
+			index(key{"", s.Name}, s)
+			if s.SourceID != "" {
+				index(key{s.SourceID, s.Name}, s)
+			}
+		}
 	}
 	out := rules.Model{DefaultAction: m.DefaultAction, Groups: make([]rules.Group, len(m.Groups))}
-	bindings := make(map[string]Binding)
+	count := 0
+	for _, g := range m.Groups {
+		for i := range g.Rules {
+			r := &g.Rules[i]
+			if r.Action == rules.ActionProxy && (r.ServerID != "" || r.ServerName != "") {
+				count++
+			}
+		}
+	}
+	bindings := make(map[string]Binding, count)
 	for gi, g := range m.Groups {
 		g.Rules = append([]rules.Rule(nil), g.Rules...)
 		for ri := range g.Rules {
@@ -44,12 +69,8 @@ func Resolve(m rules.Model, servers []server.Server) (rules.Model, map[string]Bi
 					s, b.State = found, StateOK
 				}
 			}
-			if s == nil {
-				if r.ServerID == "" && r.ServerSourceID == "" {
-					s = uniqueByName(servers, anySource, r.ServerName)
-				} else {
-					s = uniqueByName(servers, r.ServerSourceID, r.ServerName)
-				}
+			if s == nil && (r.ServerID == "" || r.ServerSourceID != "") {
+				s = byName[key{r.ServerSourceID, r.ServerName}]
 				if s != nil {
 					b.State = StateRebound
 				}
@@ -70,24 +91,4 @@ func Resolve(m rules.Model, servers []server.Server) (rules.Model, map[string]Bi
 		out.Groups[gi] = g
 	}
 	return out, bindings
-}
-
-const anySource = "\x00any"
-
-func uniqueByName(servers []server.Server, sourceID, name string) *server.Server {
-	if sourceID == "" || name == "" {
-		return nil
-	}
-	var found *server.Server
-	for i := range servers {
-		s := &servers[i]
-		if (sourceID != anySource && s.SourceID != sourceID) || s.Name != name {
-			continue
-		}
-		if found != nil {
-			return nil
-		}
-		found = s
-	}
-	return found
 }

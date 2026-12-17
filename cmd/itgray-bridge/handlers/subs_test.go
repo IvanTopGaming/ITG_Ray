@@ -44,11 +44,11 @@ func (f *fakeSubs) Remove(id string) error {
 	f.gotRemoveID = id
 	return f.removeErr
 }
-func (f *fakeSubs) SyncOne(id string) error {
+func (f *fakeSubs) SyncOneContext(_ context.Context, id string) error {
 	f.gotSyncOneID = id
 	return f.syncOneErr
 }
-func (f *fakeSubs) SyncAll() error {
+func (f *fakeSubs) SyncAllContext(context.Context) error {
 	f.syncAllCalled = true
 	return f.syncAllErr
 }

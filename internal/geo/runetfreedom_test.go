@@ -24,7 +24,7 @@ func buildFixtureZip(t *testing.T) []byte {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Write([]byte(body)); err != nil {
+		if _, err := w.Write(sampleSRS(body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -51,10 +51,10 @@ func TestResolve_Runetfreedom_ExtractsReferencedTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if b, _ := os.ReadFile(got["geosite-category-ru"]); string(b) != "GEOSITE-RU" {
+	if b, _ := os.ReadFile(got["geosite-category-ru"]); !bytes.Equal(b, sampleSRS("GEOSITE-RU")) {
 		t.Fatalf("geosite bytes = %q", b)
 	}
-	if b, _ := os.ReadFile(got["geoip-ru"]); string(b) != "GEOIP-RU" {
+	if b, _ := os.ReadFile(got["geoip-ru"]); !bytes.Equal(b, sampleSRS("GEOIP-RU")) {
 		t.Fatalf("geoip bytes = %q", b)
 	}
 
@@ -88,7 +88,7 @@ func TestResolve_Runetfreedom_CategoryFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Write([]byte("CAT-RU")); err != nil {
+	if _, err := w.Write(sampleSRS("CAT-RU")); err != nil {
 		t.Fatal(err)
 	}
 	if err := zw.Close(); err != nil {
@@ -105,12 +105,12 @@ func TestResolve_Runetfreedom_CategoryFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if b, _ := os.ReadFile(got["geosite-ru"]); string(b) != "CAT-RU" {
+	if b, _ := os.ReadFile(got["geosite-ru"]); !bytes.Equal(b, sampleSRS("CAT-RU")) {
 		t.Fatalf("fallback bytes = %q", b)
 	}
 }
 
-func TestResolve_Runetfreedom_BestEffort_SkipsMissing(t *testing.T) {
+func TestResolve_Runetfreedom_PartialBatchRejected(t *testing.T) {
 	zipBytes := buildFixtureZip(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(zipBytes)
@@ -121,14 +121,8 @@ func TestResolve_Runetfreedom_BestEffort_SkipsMissing(t *testing.T) {
 	m.zipURLOverride = srv.URL
 	got, err := m.Resolve(context.Background(), Source{Preset: PresetRunetfreedom},
 		[]string{"geoip-ru", "geosite-category-does-not-exist"})
-	if err != nil {
-		t.Fatalf("best-effort should not error when one tag succeeds: %v", err)
-	}
-	if got["geoip-ru"] == "" {
-		t.Fatal("geoip-ru should have been extracted")
-	}
-	if _, ok := got["geosite-category-does-not-exist"]; ok {
-		t.Fatal("absent tag must be skipped")
+	if err == nil || got != nil {
+		t.Fatal("incomplete archive accepted")
 	}
 }
 
@@ -149,7 +143,7 @@ func TestResolve_Runetfreedom_AllBaseTagsResolve(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Write([]byte("X")); err != nil {
+		if _, err := w.Write(sampleSRS("X")); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -1,6 +1,11 @@
 package bindings
 
-import "sync"
+import (
+	"context"
+	"sync"
+
+	"github.com/itg-team/itg-ray/internal/datastore"
+)
 
 // StoreLock serializes read-modify-write cycles over the shared on-disk
 // stores (servers.json, subscriptions.json).
@@ -20,11 +25,29 @@ import "sync"
 // TestLatency probes servers before taking it, then re-reads under the lock —
 // holding it across a 30s fetch would serialize exactly what this is meant to
 // keep concurrent.
-type StoreLock struct{ mu sync.Mutex }
+type StoreLock struct {
+	mu  sync.Mutex
+	dir string
+}
 
 // NewStoreLock returns a lock ready for use. main.go creates one and hands
 // the same instance to every service that writes the shared stores.
 func NewStoreLock() *StoreLock { return &StoreLock{} }
+
+func NewDataLock(dir string) *StoreLock { return &StoreLock{dir: dir} }
+
+func (l *StoreLock) acquire(ctx context.Context) (func(), error) {
+	l.Lock()
+	unlock, err := datastore.Acquire(ctx, l.dir)
+	if err != nil {
+		l.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		l.Unlock()
+	}, nil
+}
 
 // Lock acquires the store lock.
 func (l *StoreLock) Lock() { l.mu.Lock() }

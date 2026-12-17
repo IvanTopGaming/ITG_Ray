@@ -2,7 +2,7 @@ root = "../.."
 tmp_dir = "dist-bridge"
 
 [build]
-  cmd = "go build -o dist-bridge/itgray-bridge ../../cmd/itgray-bridge"
+  cmd = "go build -tags with_clash_api -o dist-bridge/itgray-bridge ../../cmd/itgray-bridge"
   bin = "dist-bridge/itgray-bridge"
   include_ext = ["go"]
   include_dir = ["cmd/itgray-bridge", "internal/bridge", "internal/hub"]

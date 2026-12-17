@@ -28,26 +28,21 @@ func tunInbound(t *testing.T, in *SingboxInput) map[string]any {
 	return nil
 }
 
-func TestBuildSingbox_TUN_ExcludeAddressSet(t *testing.T) {
-	ib := tunInbound(t, &SingboxInput{
-		Mode: ModeTun, TunName: "ITGRay-TUN", TunIPv4: "198.18.0.1/15",
-		Rules:               rules.Model{DefaultAction: rules.ActionProxy},
-		RouteExcludeAddress: []string{"203.0.113.7/32"},
+func TestBuildSingbox_TUN_RejectsFakeIPOverlap(t *testing.T) {
+	_, err := BuildSingbox(&SingboxInput{
+		Mode: ModeTun, TunName: "ITGRay-TUN", TunIPv4: "198.19.1.1/30",
+		FakeIP: true, XraySOCKSPort: 1081,
+		Rules: rules.Model{DefaultAction: rules.ActionProxy},
 	})
-	excl, ok := ib["route_exclude_address"]
-	if !ok {
-		t.Fatal("expected route_exclude_address to be present")
-	}
-	got, _ := json.Marshal(excl)
-	if string(got) != `["203.0.113.7/32"]` {
-		t.Fatalf("route_exclude_address = %s, want [\"203.0.113.7/32\"]", got)
+	if err == nil {
+		t.Fatal("TUN subnet intersects FakeIP pool")
 	}
 }
 
 func TestBuildSingbox_TUN_NoExcludeWhenUnset(t *testing.T) {
 	ib := tunInbound(t, &SingboxInput{
 		Mode: ModeTun, TunName: "ITGRay-TUN", TunIPv4: "198.18.0.1/15",
-		Rules: rules.Model{DefaultAction: rules.ActionProxy},
+		Rules: rules.Model{DefaultAction: rules.ActionProxy}, XraySOCKSPort: 1081,
 	})
 	if _, ok := ib["route_exclude_address"]; ok {
 		t.Fatal("route_exclude_address must be absent when RouteExcludeAddress is empty")
@@ -72,7 +67,7 @@ func routeBlock(t *testing.T, in *SingboxInput) map[string]any {
 func TestBuildSingbox_TUN_AutoDetectInterface(t *testing.T) {
 	r := routeBlock(t, &SingboxInput{
 		Mode: ModeTun, TunName: "ITGRay-TUN", TunIPv4: "198.18.0.1/15",
-		Rules: rules.Model{DefaultAction: rules.ActionProxy},
+		Rules: rules.Model{DefaultAction: rules.ActionProxy}, XraySOCKSPort: 1081,
 	})
 	if r["auto_detect_interface"] != true {
 		t.Fatalf("TUN route must set auto_detect_interface=true, got %v", r["auto_detect_interface"])
@@ -82,7 +77,7 @@ func TestBuildSingbox_TUN_AutoDetectInterface(t *testing.T) {
 func TestBuildSingbox_SysProxy_NoAutoDetectInterface(t *testing.T) {
 	r := routeBlock(t, &SingboxInput{
 		Mode: ModeSysProxy, SocksInboundPort: 1080,
-		Rules: rules.Model{DefaultAction: rules.ActionProxy},
+		Rules: rules.Model{DefaultAction: rules.ActionProxy}, XraySOCKSPort: 1081,
 	})
 	if _, ok := r["auto_detect_interface"]; ok {
 		t.Fatal("sysproxy route must NOT set auto_detect_interface (no TUN to loop)")

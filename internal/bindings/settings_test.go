@@ -30,7 +30,7 @@ func TestSettingsService_Get_DefaultsWhenMissing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "en", view.General.Language)
 	require.Equal(t, "tun", view.Network.DefaultMode)
-	require.Equal(t, "198.18.0.1/15", view.Network.TunCIDR)
+	require.Equal(t, "198.18.0.1/30", view.Network.TunCIDR)
 	require.Equal(t, "test", view.About.Version)
 	// Security detection is a v0.2 follow-up — see configstore.go.
 	require.Equal(t, "Unknown", view.Security.Method)

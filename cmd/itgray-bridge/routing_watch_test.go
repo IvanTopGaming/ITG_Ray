@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,19 +9,12 @@ import (
 	"github.com/itg-team/itg-ray/internal/hub"
 )
 
-type staticMode string
-
-func (s staticMode) Mode(context.Context) (string, error) { return string(s), nil }
-
-func TestOnRoutingEvent_ConnectedPublishesLiveMode(t *testing.T) {
-	var got []hub.Event
-	publish := func(e hub.Event) { got = append(got, e) }
-	onRoutingEvent(hub.Event{Name: hub.EventVPNStatus, Payload: map[string]any{"status": "connected"}}, staticMode("global"), publish)
-	require.Len(t, got, 1)
-	require.Equal(t, hub.EventRoutingMode, got[0].Name)
-	require.Equal(t, "global", got[0].Payload["mode"])
-	onRoutingEvent(hub.Event{Name: hub.EventVPNStatus, Payload: map[string]any{"status": "idle"}}, staticMode("global"), publish)
-	require.Len(t, got, 1)
+func TestOnRoutingEvent_ConnectedForwardsSession(t *testing.T) {
+	var got []string
+	publish := func(id string) error { got = append(got, id); return nil }
+	onRoutingEvent(hub.Event{Name: hub.EventVPNStatus, Payload: map[string]any{"status": "connected", "sessionId": "current"}}, publish)
+	onRoutingEvent(hub.Event{Name: hub.EventVPNStatus, Payload: map[string]any{"status": "idle"}}, publish)
+	require.Equal(t, []string{"current"}, got)
 }
 
 func TestRoutingClient_SurvivesBridgeRestart(t *testing.T) {

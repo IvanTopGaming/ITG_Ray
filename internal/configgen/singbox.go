@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"reflect"
 	"strings"
 
+	"github.com/itg-team/itg-ray/internal/config"
 	"github.com/itg-team/itg-ray/internal/rules"
 )
 
@@ -51,6 +54,8 @@ type SingboxInput struct {
 	XraySOCKSPort    int
 	Rules            rules.Model
 	DNSUpstreams     []string
+	DirectDNS        string
+	PeerDomains      []string
 	AllowLAN         bool   // Tier 2b: prepend LAN-bypass rule
 	IPv6Strategy     string // Tier 2b: dns.strategy override
 	// TunIPv6, when non-empty and Mode==ModeTun, is appended to the TUN
@@ -61,20 +66,7 @@ type SingboxInput struct {
 	// fakeip server "inet6_range" so AAAA queries get synthetic v6. Empty ⇒
 	// no v6 fake-IP (the "disabled" mode: v6 is captured but not tunnelled).
 	FakeIPv6Range string
-	// FakeIP, when true and Mode==ModeTun, enables sing-box's FakeIP DNS
-	// module. A/AAAA queries return synthetic IPs in 198.18.0.0/15 (which
-	// the TunIPv4 prefix covers), so DNS round-trips don't traverse the
-	// proxy. Real DNS happens once per (domain, TTL) via the "remote"
-	// server which is detoured through the proxy outbound — no LAN leak.
-	// In ModeSysProxy this field is ignored (no TUN to attach FakeIP to).
-	FakeIP bool
-	// RouteExcludeAddress, when non-empty and Mode==ModeTun, is emitted as
-	// the TUN inbound's "route_exclude_address". Used on Linux to exclude
-	// the resolved VLESS server IP from the tunnel so xray's control
-	// connection does not loop through TUN. Empty on Windows (the Windows
-	// helper adds an explicit /32 peer-route instead), so output there is
-	// unchanged.
-	RouteExcludeAddress []string
+	FakeIP        bool
 	// LogLevel sets the sing-box log block's "level". Valid sing-box
 	// values: trace|debug|info|warn|error|fatal|panic. Empty → "info".
 	LogLevel string
@@ -102,78 +94,29 @@ func logLevelOrDefault(level string) string {
 	}
 }
 
-// buildDNSBlock builds the sing-box dns block in the 1.12+ schema. In TUN
-// mode with FakeIP enabled, it emits a remote+fakeip server pair where the
-// fakeip server type returns synthetic IPs in 198.18.0.0/15 for A/AAAA
-// queries; every other query type (e.g. the HTTPS/SVCB queries virtually
-// every modern browser sends) doesn't match dns.rules and is caught by
-// dns.final:"remote" instead. When user rules route by IP to anything other
-// than the main proxy (direct, block, another server), A/AAAA queries are
-// first evaluated against "remote"; answers matching a direct rule's IP
-// conditions are re-resolved by "local", answers matching block / other-server
-// rules get the tunnelled answer itself (no lookup leaves the real IP for
-// traffic that won't go direct), and the rest stay FakeIP — otherwise the
-// connection arrives as a domain and the IP rule can never match (see
-// fakeIPDNSRules). In any other configuration, it emits a single
-// "default" server and sets dns.final to that same tag, since this branch
-// declares no dns.rules at all and every query would otherwise hit final.
-// Without dns.final, sing-box's DNS engine silently falls back to an
-// implicit type:local transport (system resolver, no tunnel, no TLS) for
-// anything final would have caught — that fallback is independent of
-// route.default_domain_resolver, which only governs domain resolution
-// outbound connections trigger, not queries arriving at the DNS engine
-// itself. Both shapes also declare a "local" server that the direct outbound's
-// domain_resolver points at, so direct-routed domains resolve off the
-// physical NIC — correct GeoDNS answers for the user's real region, no proxy
-// leak. Two deliberate choices make that geo-correct:
-//   - detour:"direct" (not type:"local"): type:"local" reads the system
-//     resolv.conf, which can loop back into the tunnel — e.g. a coexisting
-//     Tailscale sets 100.100.100.100 as the system resolver, and the forward
-//     gets hijacked into fakeip. Dialing an explicit resolver via the direct
-//     outbound egresses the physical NIC instead.
-//   - server localGeoResolver (Google 8.8.8.8), NOT the upstreams[0] used by
-//     remote: the resolver must honor EDNS Client Subnet (ECS) so the
-//     authoritative GeoDNS sees the user's real subnet. Cloudflare (1.1.1.1,
-//     the usual upstreams[0]) strips ECS and, in regions where it has no PoP,
-//     answers from a distant one — a RU user resolving a GeoDNS-guarded host
-//     via 1.1.1.1 gets a Frankfurt node (~80ms), via 8.8.8.8 a Moscow node.
-//     remote stays on upstreams[0]: it's tunnelled, so its geo is irrelevant.
-//
-// Upstream DNS uses DoT (RFC 7858) over the proxy outbound rather than
-// plain UDP/53. Without TLS the queries are visible in cleartext to the
-// exit server's network even though the user's ISP can't see them
-// (because of the VLESS tunnel). DoT closes that exit-side leak and
-// validates the resolver via TLS. Cloudflare (1.1.1.1), Google
-// (8.8.8.8), and Quad9 (9.9.9.9) all publish valid DoT certificates.
-// Custom user-configured servers that don't support DoT will fail —
-// users with such servers must use a known-DoT-capable resolver.
-//
-// The legacy schema (top-level dns.fakeip block, address-based servers,
-// {outbound:any, server:remote} catch-all rule) is rejected by sing-box
-// 1.12+ with WARN-level deprecation messages and degraded DNS handling —
-// hijack-dns silently fails to answer queries directed at the TUN gateway.
-// See https://sing-box.sagernet.org/migration/ for the migration spec.
-// localGeoResolver is the resolver the "local" DNS server queries for
-// direct-routed domains. It must honor EDNS Client Subnet so GeoDNS-guarded
-// hosts resolve to the user's real region; Google Public DNS does, Cloudflare
-// does not. See buildDNSBlock's doc comment.
 const localGeoResolver = "8.8.8.8"
+const FakeIPv4Range = config.FakeIPv4Range
+const FakeIPv6Range = config.FakeIPv6Range
+const FakeIPTTL = 5
 
-func buildDNSBlock(in *SingboxInput, upstreams []string) map[string]any {
+func buildDNSBlock(in *SingboxInput, upstream, direct string) map[string]any {
+	dot := func(tag, server, detour string) map[string]any {
+		return map[string]any{"tag": tag, "type": "tls", "server": server, "server_port": 853, "detour": detour}
+	}
 	strategy := in.IPv6Strategy
 	if strategy == "" {
 		strategy = "prefer_ipv4"
 	}
 	if in.Mode == ModeTun && in.FakeIP {
-		fakeipServer := map[string]any{"tag": "fakeip", "type": "fakeip", "inet4_range": "198.18.0.0/15"}
+		fakeipServer := map[string]any{"tag": "fakeip", "type": "fakeip", "inet4_range": FakeIPv4Range}
 		if in.FakeIPv6Range != "" {
 			fakeipServer["inet6_range"] = in.FakeIPv6Range
 		}
 		return map[string]any{
 			"servers": []map[string]any{
-				{"tag": "remote", "type": "tls", "server": upstreams[0], "detour": "proxy"},
+				dot("remote", upstream, "proxy"),
 				fakeipServer,
-				{"tag": "local", "type": "tls", "server": localGeoResolver, "detour": "direct"},
+				dot("local", direct, "direct"),
 			},
 			"rules": fakeIPDNSRules(in),
 			// No independent_cache: sing-box 1.14 deprecated it (removal in
@@ -185,8 +128,8 @@ func buildDNSBlock(in *SingboxInput, upstreams []string) map[string]any {
 	}
 	return map[string]any{
 		"servers": []map[string]any{
-			{"tag": "default", "type": "tls", "server": upstreams[0], "detour": "proxy"},
-			{"tag": "local", "type": "tls", "server": localGeoResolver, "detour": "direct"},
+			dot("default", upstream, "proxy"),
+			dot("local", direct, "direct"),
 		},
 		"final":    "default",
 		"strategy": strategy,
@@ -194,72 +137,28 @@ func buildDNSBlock(in *SingboxInput, upstreams []string) map[string]any {
 }
 
 func fakeIPDNSRules(in *SingboxInput) []map[string]any {
-	addrQuery := []string{"A", "AAAA"}
-	fakeip := map[string]any{"query_type": addrQuery, "server": "fakeip"}
-	direct, other := realIPMatchers(in)
-	if direct.empty() && other.empty() {
-		return []map[string]any{fakeip}
-	}
-	out := []map[string]any{{"query_type": addrQuery, "action": "evaluate", "server": "remote"}}
-	out = append(out, direct.rules(map[string]any{"server": "local"})...)
-	out = append(out, other.rules(map[string]any{"action": "respond"})...)
-	return append(out, fakeip)
-}
-
-type ipMatchers struct {
-	ruleSets []string
-	cidrs    []string
-	seen     map[string]bool
-}
-
-func (m *ipMatchers) empty() bool { return len(m.ruleSets) == 0 && len(m.cidrs) == 0 }
-
-func (m *ipMatchers) addSet(tag string) {
-	if !m.seen["set:"+tag] {
-		m.seen["set:"+tag] = true
-		m.ruleSets = append(m.ruleSets, tag)
-	}
-}
-
-func (m *ipMatchers) addCIDR(c string) {
-	if !strings.Contains(c, "/") {
-		if strings.Contains(c, ":") {
-			c += "/128"
-		} else {
-			c += "/32"
-		}
-	}
-	if !m.seen["cidr:"+c] {
-		m.seen["cidr:"+c] = true
-		m.cidrs = append(m.cidrs, c)
-	}
-}
-
-func (m *ipMatchers) rules(tail map[string]any) []map[string]any {
 	var out []map[string]any
-	if len(m.ruleSets) > 0 {
-		r := map[string]any{"match_response": true, "rule_set": m.ruleSets}
-		for k, v := range tail {
-			r[k] = v
-		}
-		out = append(out, r)
+	if len(in.PeerDomains) > 0 {
+		out = append(out, map[string]any{
+			"inbound": []string{""}, "domain": in.PeerDomains, "query_type": []string{"A", "AAAA"}, "server": "local",
+		})
 	}
-	if len(m.cidrs) > 0 {
-		r := map[string]any{"match_response": true, "ip_cidr": m.cidrs}
-		for k, v := range tail {
-			r[k] = v
-		}
-		out = append(out, r)
+	if in.FakeIPv6Range == "" && in.TunIPv6 != "" {
+		return append(out,
+			map[string]any{"query_type": []string{"AAAA"}, "action": "predefined", "rcode": "NOERROR"},
+			map[string]any{"query_type": []string{"A"}, "server": "fakeip", "rewrite_ttl": FakeIPTTL},
+		)
 	}
-	return out
+	return append(out, map[string]any{"query_type": []string{"A", "AAAA"}, "server": "fakeip", "rewrite_ttl": FakeIPTTL})
 }
 
-func realIPMatchers(in *SingboxInput) (direct, other *ipMatchers) {
-	direct = &ipMatchers{seen: map[string]bool{}}
-	other = &ipMatchers{seen: map[string]bool{}}
+func ruleIndices(in *SingboxInput) (lan, address int) {
+	lan, address = -1, -1
+	safety := rules.DefaultModel().Groups[0].Rules[0]
+	index := 0
 	for gi := range in.Rules.Groups {
 		g := &in.Rules.Groups[gi]
-		if !g.Enabled || g.Locked {
+		if !g.Enabled {
 			continue
 		}
 		for ri := range g.Rules {
@@ -267,24 +166,22 @@ func realIPMatchers(in *SingboxInput) (direct, other *ipMatchers) {
 			if !r.Enabled {
 				continue
 			}
-			target := other
-			switch {
-			case r.Action == rules.ActionDirect:
-				target = direct
-			case r.Action == rules.ActionProxy && (in.RuleOutbound == nil || in.RuleOutbound(r) == ""):
-				continue
-			}
-			for _, geo := range r.Conditions.Geo {
-				if tag, ok := strings.CutPrefix(geo, "geoip:"); ok {
-					target.addSet("geoip-" + tag)
+			if g.ID == "safety" && g.Locked && r.ID == safety.ID && r.Action == safety.Action && reflect.DeepEqual(r.Conditions, safety.Conditions) {
+				lan = index
+			} else if address < 0 {
+				if len(r.Conditions.IPCIDRs) > 0 {
+					address = index
+				}
+				for _, geo := range r.Conditions.Geo {
+					if strings.HasPrefix(geo, "geoip:") {
+						address = index
+					}
 				}
 			}
-			for _, c := range r.Conditions.IPCIDRs {
-				target.addCIDR(c)
-			}
+			index++
 		}
 	}
-	return direct, other
+	return lan, address
 }
 
 // defaultDomainResolverFor picks the server tag that route.default_domain_resolver
@@ -373,11 +270,6 @@ func collectRuleSetTags(route map[string]any) []string {
 	return tags
 }
 
-// lanBypassCIDRs is the canonical RFC1918 + loopback + link-local + multicast
-// IPv4/IPv6 list used for "send LAN traffic direct, bypass the proxy". Shared
-// between AllowLAN-driven prepend (Tier 2b) and applyTunModeKillswitch's
-// existing LAN-direct rule so both paths emit the identical sing-box rule
-// shape.
 var lanBypassCIDRs = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",
@@ -398,185 +290,119 @@ func lanBypassRule() map[string]any {
 	return map[string]any{"ip_cidr": cidrs, "outbound": "direct"}
 }
 
-// prependLanBypass inserts lanBypassRule() immediately after the existing
-// first rule (the sniff action prepended in BuildSingbox). If the rules
-// slice is empty it just makes the bypass the first rule. Idempotency is
-// caller-managed: BuildSingbox calls this once per build at most.
-func prependLanBypass(rules []map[string]any) []map[string]any {
-	rule := lanBypassRule()
-	if len(rules) == 0 {
-		return []map[string]any{rule}
+func applyRouting(route map[string]any, in *SingboxInput) {
+	user, _ := route["rules"].([]any)
+	ordered := make([]any, 0, len(user)+8)
+	if in.Mode == ModeTun {
+		ordered = append(ordered, map[string]any{
+			"inbound": "in-tun", "network": []string{"tcp", "udp"}, "port": 53, "action": "hijack-dns",
+		})
 	}
-	out := make([]map[string]any, 0, len(rules)+1)
-	out = append(out, rules[0], rule)
-	out = append(out, rules[1:]...)
-	return out
+	ordered = append(ordered, map[string]any{"action": "sniff"})
+	if in.Mode == ModeTun {
+		route["auto_detect_interface"] = true
+		ordered = append(ordered, map[string]any{"protocol": "dns", "action": "hijack-dns"})
+	}
+	if in.IPv6Strategy == "ipv4_only" || (in.Mode == ModeTun && in.TunIPv6 != "" && in.FakeIPv6Range == "") {
+		ordered = append(ordered, map[string]any{
+			"type": "logical", "mode": "and", "action": "reject",
+			"rules": []map[string]any{
+				{"ip_cidr": []string{"::/0"}},
+				{"ip_cidr": []string{"::1/128", "fc00::/7", "fe80::/10"}, "invert": true},
+			},
+		})
+	}
+	lan, address := ruleIndices(in)
+	if lan >= 0 {
+		if in.AllowLAN {
+			ordered = append(ordered, user[lan])
+		}
+		user = append(user[:lan], user[lan+1:]...)
+		if address > lan {
+			address--
+		}
+	} else if in.AllowLAN {
+		ordered = append(ordered, lanBypassRule())
+	}
+	if in.ClashAPI != nil {
+		ordered = append(ordered,
+			map[string]any{"clash_mode": "Direct", "outbound": "direct"},
+			map[string]any{"clash_mode": "Global", "outbound": "proxy"})
+	}
+	if address >= 0 {
+		ordered = append(ordered, user[:address]...)
+		user = user[address:]
+		resolver := map[string]any{"action": "resolve", "server": defaultDomainResolverFor(in)}
+		if in.IPv6Strategy != "" {
+			resolver["strategy"] = in.IPv6Strategy
+		}
+		ordered = append(ordered, resolver)
+	}
+	route["rules"] = append(ordered, user...)
 }
 
-// hasEquivalentLanBypass reports whether the rules slice already contains a
-// rule whose ip_cidr is a superset of lanBypassCIDRs with outbound:"direct".
-// The safety-group default model loaded by cmd/itgray-bridge/configbuilder.go
-// compiles to exactly such a rule; without this check applyTunModeKillswitch
-// would emit a second identical one.
-func hasEquivalentLanBypass(routeRules any) bool {
-	check := func(m map[string]any) bool {
-		if m["outbound"] != "direct" {
-			return false
-		}
-		if _, conditional := m["clash_mode"]; conditional {
-			return false
-		}
-		if m["type"] == "logical" {
-			nested, ok := m["rules"].([]any)
-			if !ok || m["mode"] != "or" || len(nested) != 2 {
-				return false
-			}
-			marker, ok := nested[1].(map[string]any)
-			if !ok || len(marker) != 1 || marker["inbound"] == nil {
-				return false
-			}
-			inner, ok := nested[0].(map[string]any)
-			if !ok {
-				return false
-			}
-			m = inner
-		}
-		present := map[string]bool{}
-		switch xs := m["ip_cidr"].(type) {
-		case []any:
-			for _, c := range xs {
-				if s, ok := c.(string); ok {
-					present[s] = true
-				}
-			}
-		case []string:
-			for _, s := range xs {
-				present[s] = true
-			}
-		default:
-			return false
-		}
-		for _, want := range lanBypassCIDRs {
-			if !present[want] {
-				return false
-			}
-		}
-		return true
+func validateTunPrefix(cidr, pool string, ipv4 bool) error {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil || p.Addr().Is4() != ipv4 || p.Addr().Is4In6() || !p.Addr().IsGlobalUnicast() || !p.Contains(p.Addr().Next()) {
+		return fmt.Errorf("invalid TUN subnet or no room for DNS: %q", cidr)
 	}
-	switch s := routeRules.(type) {
-	case []map[string]any:
-		for _, m := range s {
-			if check(m) {
-				return true
-			}
-		}
-	case []any:
-		for _, r := range s {
-			if m, ok := r.(map[string]any); ok && check(m) {
-				return true
-			}
+	if pool != "" {
+		fake, err := netip.ParsePrefix(pool)
+		if err != nil || fake.Addr().Is4() != ipv4 || p.Overlaps(fake) {
+			return fmt.Errorf("invalid FakeIP pool %q for TUN subnet %q", pool, cidr)
 		}
 	}
-	return false
+	return nil
 }
 
-// applyTunModeKillswitch hardens the route block for TUN mode: it sets
-// the route's "final" outbound to "block" (killswitch — unmatched traffic
-// is dropped rather than leaked to the proxy) and prepends an
-// RFC1918+loopback ip_cidr→direct rule immediately after the leading
-// sniff action so the user can still reach their own LAN (printers, ssh,
-// NAS) without the tunnel. The type-switch mirrors the sniff-prepend
-// logic in BuildSingbox to handle both []map[string]any and []any rule
-// slices that can arise from JSON round-tripping. Note: sing-box's route
-// schema names this key "final" (not "default_outbound"); we keep that
-// nomenclature so library validation accepts the document.
-func applyTunModeKillswitch(route map[string]any, lanBypassPrepended bool, blockIPv6 bool) {
-	route["final"] = "block"
-	if !lanBypassPrepended && hasEquivalentLanBypass(route["rules"]) {
-		lanBypassPrepended = true
+func validateListeners(in *SingboxInput) error {
+	seen := map[int]string{}
+	add := func(port int, name string) error {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("%s: invalid port %d", name, port)
+		}
+		if owner, ok := seen[port]; ok {
+			return fmt.Errorf("port %d used by both %s and %s", port, owner, name)
+		}
+		seen[port] = name
+		return nil
 	}
-	// hijackDnsRule feeds DNS traffic (detected via sniff in the rule
-	// preceding it) into sing-box's DNS engine so that FakeIP and other
-	// DNS rules can take effect. Without this, TUN inbound treats UDP/53
-	// as opaque traffic and bypasses the DNS module entirely.
-	hijackDnsRule := map[string]any{"protocol": "dns", "action": "hijack-dns"}
-	// Insert hijack-dns (and lanRule when not already prepended) right after
-	// the first rule (the sniff action prepended in BuildSingbox). Order
-	// matters: sniff must run first to populate protocol metadata; hijack-dns
-	// must run before LAN-direct so DNS to the LAN gateway is also hijacked
-	// into the DNS engine, not shunted around it.
-	switch existing := route["rules"].(type) {
-	case []map[string]any:
-		if lanBypassPrepended {
-			// LAN already there from AllowLAN; just inject hijack-dns after sniff.
-			if len(existing) > 0 {
-				route["rules"] = append([]map[string]any{existing[0], hijackDnsRule}, existing[1:]...)
-			} else {
-				route["rules"] = []map[string]any{hijackDnsRule}
-			}
-		} else {
-			lanRule := lanBypassRule()
-			if len(existing) > 0 {
-				route["rules"] = append([]map[string]any{existing[0], hijackDnsRule, lanRule}, existing[1:]...)
-			} else {
-				route["rules"] = []map[string]any{hijackDnsRule, lanRule}
-			}
-		}
-	case []any:
-		if lanBypassPrepended {
-			if len(existing) > 0 {
-				route["rules"] = append([]any{existing[0], hijackDnsRule}, existing[1:]...)
-			} else {
-				route["rules"] = []any{hijackDnsRule}
-			}
-		} else {
-			lanRule := lanBypassRule()
-			if len(existing) > 0 {
-				route["rules"] = append([]any{existing[0], hijackDnsRule, lanRule}, existing[1:]...)
-			} else {
-				route["rules"] = []any{hijackDnsRule, lanRule}
-			}
-		}
-	default:
-		if lanBypassPrepended {
-			route["rules"] = []map[string]any{hijackDnsRule}
-		} else {
-			route["rules"] = []map[string]any{hijackDnsRule, lanBypassRule()}
+	if err := add(in.XraySOCKSPort, "Xray SOCKS"); err != nil {
+		return err
+	}
+	if err := add(XrayAPIPort, "Xray API"); err != nil {
+		return err
+	}
+	if in.ClashAPI != nil {
+		if err := add(in.ClashAPI.Port, "Clash API"); err != nil {
+			return err
 		}
 	}
-	// Append a catch-all proxy rule at the END so default traffic that
-	// didn't match LAN exception or user rules goes through the proxy
-	// instead of falling through to final="block" (which would drop
-	// every default packet, including DNS to the FakeIP layer).
-	// final="block" stays as defense-in-depth for malformed configs;
-	// killswitch behavior on proxy outbound failure is preserved by
-	// sing-box's drop-on-outbound-failure semantics.
-	//
-	// When blockIPv6 is set ("disabled" mode: v6 is captured by the TUN but
-	// must not be tunnelled), a ::/0 → block rule is inserted just before the
-	// catch-all. LAN v6 (fc00::/7, fe80::/10) already matched the LAN-bypass
-	// rule earlier, so only global v6 reaches this block.
-	tail := make([]map[string]any, 0, 2)
-	if blockIPv6 {
-		tail = append(tail, map[string]any{"ip_cidr": []any{"::/0"}, "outbound": "block"})
-	}
-	tail = append(tail, map[string]any{"outbound": "proxy"})
-	switch existing := route["rules"].(type) {
-	case []map[string]any:
-		route["rules"] = append(existing, tail...)
-	case []any:
-		for _, r := range tail {
-			existing = append(existing, r)
+	if in.SocksInboundPort != 0 || in.Mode == ModeSysProxy {
+		if err := add(in.SocksInboundPort, "SOCKS"); err != nil {
+			return err
 		}
-		route["rules"] = existing
 	}
+	if in.HTTPInboundPort != 0 && in.HTTPInboundPort != in.SocksInboundPort {
+		if err := add(in.HTTPInboundPort, "HTTP"); err != nil {
+			return err
+		}
+	}
+	for _, p := range in.ExtraProxies {
+		if err := add(p.Port, p.Tag); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// BuildSingbox generates a sing-box config: mixed (HTTP+SOCKS5) inbound for
-// local apps, three outbounds (proxy/direct/block), and the compiled rule
-// engine driving routing decisions. The "proxy" outbound is a SOCKS5 client
-// pointed at the embedded xray-core's local listener.
 func BuildSingbox(in *SingboxInput) ([]byte, error) {
+	if err := validateListeners(in); err != nil {
+		return nil, err
+	}
+	if in.Mode == ModeTun && in.TunName == "" {
+		return nil, fmt.Errorf("TUN name required")
+	}
 	ruleBytes, err := rules.CompileOpts(in.Rules, rules.CompileOptions{OutboundFor: in.RuleOutbound, Mark: in.MarkRules})
 	if err != nil {
 		slog.Error("singbox build failed", slog.String("scope", "configgen"),
@@ -590,69 +416,22 @@ func BuildSingbox(in *SingboxInput) ([]byte, error) {
 		return nil, err
 	}
 
-	if in.ClashAPI != nil {
-		globalLan := map[string]any{"clash_mode": "Global"}
-		for k, v := range lanBypassRule() {
-			globalLan[k] = v
-		}
-		clashRules := []any{
-			map[string]any{"clash_mode": "Direct", "outbound": "direct"},
-			globalLan,
-		}
-		if in.Mode == ModeTun && in.TunIPv6 != "" && in.FakeIPv6Range == "" {
-			clashRules = append(clashRules, map[string]any{"clash_mode": "Global", "ip_cidr": []any{"::/0"}, "outbound": "block"})
-		}
-		clashRules = append(clashRules, map[string]any{"clash_mode": "Global", "outbound": "proxy"})
-		switch existing := route["rules"].(type) {
-		case []any:
-			route["rules"] = append(clashRules, existing...)
-		default:
-			route["rules"] = clashRules
-		}
-	}
+	applyRouting(route, in)
 
-	// Prepend sniff action rule (sing-box 1.13+: legacy inbound sniff fields replaced by route rule actions).
-	sniffRule := map[string]any{"action": "sniff"}
-	switch existing := route["rules"].(type) {
-	case []map[string]any:
-		route["rules"] = append([]map[string]any{sniffRule}, existing...)
-	case []any:
-		route["rules"] = append([]any{sniffRule}, existing...)
-	default:
-		route["rules"] = []map[string]any{sniffRule}
+	upstream, direct := "1.1.1.1", localGeoResolver
+	if len(in.DNSUpstreams) > 1 {
+		return nil, fmt.Errorf("expected a single DNS-over-TLS server")
 	}
-
-	lanBypassPrepended := false
-	if in.AllowLAN {
-		// After json.Unmarshal + the sniff prepend above, route["rules"] is
-		// []any (sniff and existing rules are heterogeneous map types). Convert
-		// back to []map[string]any so prependLanBypass can do its insertion,
-		// then store back as the same shape — JSON marshal handles either.
-		if rs, ok := route["rules"].([]any); ok {
-			typed := make([]map[string]any, 0, len(rs))
-			for _, r := range rs {
-				if m, ok := r.(map[string]any); ok {
-					typed = append(typed, m)
-				}
-			}
-			route["rules"] = prependLanBypass(typed)
-			lanBypassPrepended = true
+	if len(in.DNSUpstreams) == 1 {
+		upstream = in.DNSUpstreams[0]
+	}
+	if in.DirectDNS != "" {
+		direct = in.DirectDNS
+	}
+	for _, text := range []string{upstream, direct} {
+		if err := (config.DNS{Mode: "custom", Servers: []string{text}}).Validate(); err != nil {
+			return nil, fmt.Errorf("invalid DNS-over-TLS server IP: %w", err)
 		}
-	}
-	if in.Mode == ModeTun {
-		blockIPv6 := in.TunIPv6 != "" && in.FakeIPv6Range == ""
-		applyTunModeKillswitch(route, lanBypassPrepended, blockIPv6)
-		// Bind outbound connections to the auto-detected default interface so
-		// direct-routed traffic egresses the physical NIC instead of looping
-		// back into the TUN (auto_route captures all destinations, including
-		// sing-box's own direct outbound). Without this, any "direct" rule
-		// (2ip.io, LAN bypass, etc.) times out. Cross-platform.
-		route["auto_detect_interface"] = true
-	}
-
-	upstreams := in.DNSUpstreams
-	if len(upstreams) == 0 {
-		upstreams = []string{"1.1.1.1", "8.8.8.8"}
 	}
 
 	// 1.12+ schema requires route.default_domain_resolver (or per-outbound
@@ -664,8 +443,25 @@ func BuildSingbox(in *SingboxInput) ([]byte, error) {
 	var inbound map[string]any
 	switch in.Mode {
 	case ModeTun:
-		address := []string{in.TunIPv4}
+		v4 := in.TunIPv4
+		if v4 == "198.18.0.1/15" {
+			v4 = "198.18.0.1/30"
+		}
+		var pool4, pool6 string
+		if in.FakeIP {
+			pool4, pool6 = FakeIPv4Range, in.FakeIPv6Range
+			if pool6 == "" {
+				pool6 = FakeIPv6Range
+			}
+		}
+		if err := validateTunPrefix(v4, pool4, true); err != nil {
+			return nil, err
+		}
+		address := []string{v4}
 		if in.TunIPv6 != "" {
+			if err := validateTunPrefix(in.TunIPv6, pool6, false); err != nil {
+				return nil, err
+			}
 			address = append(address, in.TunIPv6)
 		}
 		// Sniffing is configured via the route-rule action prepended above
@@ -681,9 +477,6 @@ func BuildSingbox(in *SingboxInput) ([]byte, error) {
 		if in.MTU > 0 {
 			inbound["mtu"] = in.MTU
 		}
-		if len(in.RouteExcludeAddress) > 0 {
-			inbound["route_exclude_address"] = in.RouteExcludeAddress
-		}
 	default:
 		// Note: legacy inbound `sniff` / `sniff_override_destination` fields
 		// were removed in sing-box 1.13; sniffing is now a route-rule action
@@ -698,7 +491,7 @@ func BuildSingbox(in *SingboxInput) ([]byte, error) {
 
 	doc := map[string]any{
 		"log": map[string]any{"level": logLevelOrDefault(in.LogLevel), "timestamp": true},
-		"dns": buildDNSBlock(in, upstreams),
+		"dns": buildDNSBlock(in, upstream, direct),
 		"outbounds": []map[string]any{
 			{
 				"type":        "socks",
@@ -708,26 +501,11 @@ func BuildSingbox(in *SingboxInput) ([]byte, error) {
 				"version":     "5",
 			},
 			{"type": "direct", "tag": "direct", "domain_resolver": "local"},
-			{"type": "block", "tag": "block"},
 		},
 		"route": route,
 	}
 	if in.MarkRules {
 		route["find_process"] = true
-		outbounds := doc["outbounds"].([]map[string]any)
-		for gi := range in.Rules.Groups {
-			g := &in.Rules.Groups[gi]
-			if !g.Enabled {
-				continue
-			}
-			for ri := range g.Rules {
-				r := &g.Rules[ri]
-				if r.Enabled && r.Action == rules.ActionBlock {
-					outbounds = append(outbounds, map[string]any{"type": "block", "tag": rules.BlockOutbound(r.ID)})
-				}
-			}
-		}
-		doc["outbounds"] = outbounds
 	}
 	if len(in.ExtraProxies) > 0 {
 		outbounds := doc["outbounds"].([]map[string]any)
@@ -788,6 +566,9 @@ func BuildSingbox(in *SingboxInput) ([]byte, error) {
 // A zero port means "not wanted" and yields no inbound for that protocol.
 func localProxyInbounds(socksPort, httpPort int) []map[string]any {
 	var out []map[string]any
+	if socksPort > 0 && socksPort == httpPort {
+		return []map[string]any{{"type": "mixed", "tag": "in-local", "listen": "127.0.0.1", "listen_port": socksPort}}
+	}
 	if socksPort > 0 {
 		out = append(out, map[string]any{
 			"type":        "socks",

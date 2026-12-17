@@ -70,6 +70,32 @@ func TestClient_WrongSecretErrors(t *testing.T) {
 	require.Error(t, c.SetMode(context.Background(), "rule"))
 }
 
+func TestWatchRejects(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/logs?level=debug" || r.Header.Get("Authorization") != "Bearer sec" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		for _, event := range []map[string]string{
+			{"type": "info", "payload": "router: match[1] => reject"},
+			{"type": "debug", "payload": "router: match[2] => route(proxy)"},
+			{"type": "debug", "payload": "router: match[3] => reject"},
+		} {
+			_ = json.NewEncoder(w).Encode(event)
+		}
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+	c := New(ts.Listener.Addr().(*net.TCPAddr).Port, "sec")
+	var got []string
+	err := c.WatchRejects(ctx, func(msg string) { got = append(got, msg); cancel() })
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []string{"router: match[3] => reject"}, got)
+}
+
 func TestClient_RejectsUnknownMode(t *testing.T) {
 	c, calls := fakeAPI(t, "Rule")
 	require.Error(t, c.SetMode(context.Background(), "turbo"))

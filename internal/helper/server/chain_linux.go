@@ -4,8 +4,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,13 +20,6 @@ import (
 	"github.com/itg-team/itg-ray/internal/logging"
 )
 
-// runtimeDir is the root-writable scratch directory where the privileged
-// daemon persists each session's sing-box/xray configs and log files.
-// Unlike Windows (%ProgramData%\ITG Ray\Helper\runtime), Linux has no
-// per-session cleanup dance — sing-box's auto_route owns routes + DNS
-// natively, so there is nothing host-level to preserve across sessions.
-// runtimeDir is a var (not const) so tests can point it at a writable temp
-// directory; in production it is always the root-owned /run path.
 var runtimeDir = "/run/itgray-helper"
 
 // spawnCore is the process spawner, overridable in tests.
@@ -75,16 +66,16 @@ var stopChildBestEffort = func(c *supervisor.Child, grace time.Duration) error {
 	return c.Stop(grace)
 }
 
-// chainState tracks the active session inside the daemon process. On Linux
-// it is deliberately thinner than the Windows twin: no route snapshot, no
-// peer-route, no DNS/NRPT restore state — sing-box's auto_route creates the
-// TUN and owns routes + DNS hijack as root, and the config's
-// route_exclude_address (set bridge-side) handles the server-loop.
 type chainState struct {
-	sessionID string
-	stopping  bool
-	singbox   *supervisor.Child
-	xray      *supervisor.Child
+	sessionID   string
+	serverID    string
+	options     SessionOptions
+	connectedAt int64
+	mode        string
+	policy      *linuxPolicy
+	stopping    bool
+	singbox     *supervisor.Child
+	xray        *supervisor.Child
 
 	// xrayAPI is the gRPC client to xray-core's StatsService. Created in
 	// NewStartChainHandler after xray spawns successfully; closed in
@@ -107,10 +98,24 @@ type statsClient interface {
 }
 
 var (
-	chainMu        sync.Mutex
 	activeSess     *chainState
 	stopChainCores = stopBoth
 )
+
+func sessionStatus(out *ServiceStatusResult, verify bool) {
+	if s := activeSess; s != nil {
+		out.SessionID, out.ServerID, out.Mode = s.sessionID, s.serverID, s.mode
+		out.Revision, out.ConnectedAt = s.options.Revision, s.connectedAt
+		out.setLiveness(s.stopping, s.singbox, s.xray)
+		if p := s.policy; verify && p != nil && p.Guard && p.readRules != nil && p.Installed == len(p.rules()) {
+			confirmed := p.guardConfirmed
+			if err := p.verifyRules(p.readRules); err != nil && confirmed {
+				slog.Warn("TUN protection can no longer be confirmed", "scope", "helper", "err", err)
+			}
+		}
+		out.GuardActive = s.policy != nil && s.policy.guardConfirmed
+	}
+}
 
 func IsCleanupPending() bool {
 	chainMu.Lock()
@@ -140,23 +145,8 @@ func binaryPath(name string) (string, error) {
 	return filepath.Join(filepath.Dir(exe), name), nil
 }
 
-// newSessionID returns a 16-char hex session id from 8 random bytes.
-// crypto/rand.Read only fails on a broken entropy source, so the error
-// is intentionally discarded.
-func newSessionID() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
-// NewStartChainHandler is the OpStartChain handler. It persists the
-// bridge-supplied configs, spawns sing-box then xray as external
-// processes, and tracks the session. Sing-box's auto_route owns the TUN,
-// catch-all routes, and DNS hijack natively — so unlike Windows this
-// handler performs no route/gateway/adapter/DNS/NRPT host mutation. Any
-// mid-flow failure rolls back whatever spawned.
 func NewStartChainHandler() Handler {
-	return func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
+	return func(ctx context.Context, args json.RawMessage) (result json.RawMessage, startErr error) {
 		var a StartChainArgs
 		if err := json.Unmarshal(args, &a); err != nil {
 			return nil, fmt.Errorf("decode args: %w", err)
@@ -180,26 +170,48 @@ func NewStartChainHandler() Handler {
 		if activeSess != nil {
 			return nil, fmt.Errorf("chain already running (session=%s)", activeSess.sessionID)
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := claimStart(&a); err != nil {
+			return nil, err
+		}
+		if err := checkListeners(ctx, &a); err != nil {
+			return nil, err
+		}
 
 		slog.Info("chain start", slog.String("scope", "helper"), slog.String("mode", a.Mode))
 
-		state := &chainState{sessionID: newSessionID()}
+		state := &chainState{sessionID: a.SessionID, serverID: a.ServerID, mode: a.Mode, options: a.SessionOptions}
 
 		// rollback runs in reverse order of operations performed; only the
 		// operations whose `done` flag is set actually reverse.
 		var doneSingbox, doneXray bool
 		rollback := func() {
+			failed := false
 			if doneXray && state.xray != nil {
 				if err := stopChildBestEffort(state.xray, 2*time.Second); err != nil {
+					failed = true
 					slog.Warn("chain teardown: xray stop failed", slog.String("scope", "helper"),
 						slog.String("session", state.sessionID), slog.String("err", logging.RedactError(err)))
 				}
 			}
 			if doneSingbox && state.singbox != nil {
 				if err := stopChildBestEffort(state.singbox, 2*time.Second); err != nil {
+					failed = true
 					slog.Warn("chain teardown: singbox stop failed", slog.String("scope", "helper"),
 						slog.String("session", state.sessionID), slog.String("err", logging.RedactError(err)))
 				}
+			}
+			if !failed && state.policy != nil {
+				if err := state.policy.close(); err != nil {
+					failed = true
+					slog.Error("routing rollback failed", "err", err)
+				}
+			}
+			if failed {
+				state.stopping = true
+				activeSess = state
 			}
 		}
 
@@ -210,11 +222,21 @@ func NewStartChainHandler() Handler {
 			return nil, fmt.Errorf("mkdir runtime dir: %w", err)
 		}
 
-		// Step 2: persist configs VERBATIM. The bridge already generated
-		// them (including route_exclude_address for the server-loop), so this
-		// handler never touches configgen. Only the operation name is logged
-		// on failure — config bytes carry server credentials and must never
-		// reach the log stream.
+		if a.Mode == "tun" {
+			state.policy = &linuxPolicy{}
+			if err := state.policy.prepare(&a); err != nil {
+				return nil, fmt.Errorf("TUN policy: %w", err)
+			}
+			var pool poolReservation
+			if err := pool.reserve(&a, filepath.Join(runtimeDir, "fakeip-pools.json"), time.Now()); err != nil {
+				return nil, err
+			}
+			defer func() {
+				if !doneSingbox {
+					startErr = errors.Join(startErr, pool.releaseUnused())
+				}
+			}()
+		}
 		sbPath := filepath.Join(runtimeDir, "sing-box.json")
 		sbCfg := sanitizeCoreConfig("sing-box", a.SingboxConfig, runtimeDir)
 		if err := os.WriteFile(sbPath, sbCfg, 0o640); err != nil { //nolint:gosec // /run/itgray-helper, root-only
@@ -230,7 +252,6 @@ func NewStartChainHandler() Handler {
 			return nil, fmt.Errorf("write xray config: %w", err)
 		}
 
-		// Step 3: spawn sing-box (creates its own TUN via auto_route).
 		sbExe, err := binaryPath("sing-box")
 		if err != nil {
 			slog.Error("chain start failed", slog.String("scope", "helper"),
@@ -238,6 +259,12 @@ func NewStartChainHandler() Handler {
 			return nil, fmt.Errorf("binary path: %w", err)
 		}
 		sbLog := filepath.Join(runtimeDir, "sing-box.log")
+		if state.policy != nil {
+			if err := state.policy.install(); err != nil {
+				rollback()
+				return nil, fmt.Errorf("TUN policy: %w", err)
+			}
+		}
 		state.singbox, err = spawnCore("sing-box", sbExe,
 			[]string{"run", "-c", sbPath},
 			sbLog)
@@ -268,19 +295,33 @@ func NewStartChainHandler() Handler {
 			return nil, fmt.Errorf("spawn xray: %w", err)
 		}
 		doneXray = true
+		if err := awaitChain(ctx, state.singbox, state.xray, &a); err != nil {
+			rollback()
+			return nil, err
+		}
+		if state.policy != nil {
+			if err := state.policy.check(ctx); err != nil {
+				rollback()
+				return nil, err
+			}
+		}
 
 		// xray is up; create a lazy gRPC client to its StatsService. No dial
 		// yet — the first OpServiceStatus call dials, and a failure there is
 		// non-fatal (last-cached values are returned).
 		state.xrayAPI = xrayapi.New(fmt.Sprintf("127.0.0.1:%d", configgen.XrayAPIPort))
 
+		state.connectedAt = time.Now().UnixMilli()
 		activeSess = state
 
-		// Launch the crash watcher for THIS session. It clears activeSess on
-		// an unexpected core exit so IsChainActive() flips false and chainctl's
-		// drop handler reacts. Bound to `state` by pointer identity; a later
-		// StopChain/StartChain swaps activeSess and the watcher no-ops.
-		go watchChainExit(state)
+		watcher := coreWatch{args: a, sb: state.singbox, xr: &state.xray, exe: xrExe, dir: runtimeDir,
+			active: func() bool { return activeSess == state && !state.stopping },
+			onExit: func() { _ = stopChainLocked(state.policy != nil && state.policy.Guard) },
+		}
+		if state.policy != nil {
+			watcher.routable = state.policy.routable
+		}
+		go watcher.run(ctx)
 
 		slog.Debug("chain start ok", slog.String("scope", "helper"),
 			slog.String("session", state.sessionID), slog.String("mode", a.Mode))
@@ -293,65 +334,6 @@ func NewStartChainHandler() Handler {
 			XrayPid:    state.xray.Pid(),
 		})
 	}
-}
-
-// watchChainExit watches the started cores for THIS session and, on the
-// first UNEXPECTED core exit, runs the same teardown StopChain performs so
-// activeSess flips to nil. It is launched as a goroutine at the end of the
-// OpStartChain success path and returns after the first exit + teardown
-// (or immediately if the session was already replaced/torn down), so it
-// cannot leak.
-//
-// Concurrency contract: it does NOT hold chainMu while waiting on the
-// Done() channels — only while inspecting/clearing activeSess. The identity
-// guard (pointer equality against the session it was bound to) makes the
-// teardown a strict no-op if an explicit StopChain or a newer StartChain
-// already swapped activeSess, so there is no double teardown.
-func watchChainExit(sess *chainState) {
-	// Wait for the first core to exit. Child.Done() on a nil child returns
-	// an already-closed channel, which would fire this select immediately —
-	// so only wait on the cores that were actually spawned. Both are always
-	// non-nil on the success path, but guard defensively.
-	chainMu.Lock()
-	if activeSess != sess || sess.stopping {
-		chainMu.Unlock()
-		return
-	}
-	var singboxDone, xrayDone <-chan struct{}
-	if sess.singbox != nil {
-		singboxDone = sess.singbox.Done()
-	}
-	if sess.xray != nil {
-		xrayDone = sess.xray.Done()
-	}
-
-	chainMu.Unlock()
-
-	var which string
-	select {
-	case <-singboxDone:
-		which = "sing-box"
-	case <-xrayDone:
-		which = "xray"
-	}
-
-	chainMu.Lock()
-	defer chainMu.Unlock()
-
-	// Identity guard: only tear down if THIS session is still the active one.
-	// If activeSess is nil (already stopped) or a different *chainState (a
-	// newer StartChain ran), do nothing — the teardown already happened or
-	// belongs to someone else.
-	if activeSess != sess || sess.stopping {
-		return
-	}
-
-	slog.Warn("core exited unexpectedly; clearing active chain session",
-		slog.String("scope", "helper"), slog.String("session", sess.sessionID), slog.String("core", which))
-
-	// Same teardown StopActiveChain/OpStopChain run. stopActiveChainLocked
-	// requires chainMu held and activeSess != nil — both satisfied here.
-	_ = stopActiveChainLocked()
 }
 
 // NewStopChainHandler is the OpStopChain handler. It tears the chain
@@ -369,10 +351,11 @@ func NewStopChainHandler() Handler {
 		chainMu.Lock()
 		defer chainMu.Unlock()
 		if activeSess == nil {
+			startToken = newStartToken()
 			return json.RawMessage(`{"status":"no-active-chain"}`), nil
 		}
-		if a.SessionID != "" && a.SessionID != activeSess.sessionID {
-			return nil, fmt.Errorf("session id mismatch: caller=%s active=%s", a.SessionID, activeSess.sessionID)
+		if a.SessionID == "" || a.SessionID != activeSess.sessionID {
+			return nil, errors.New("session id mismatch")
 		}
 
 		slog.Info("chain stop", slog.String("scope", "helper"), slog.String("session", activeSess.sessionID))
@@ -415,13 +398,14 @@ func StopActiveChain() error {
 // best-effort errors accumulated during teardown (empty slice on full
 // success).
 func stopActiveChainLocked() []string {
+	return stopChainLocked(false)
+}
+
+func stopChainLocked(keepGuard bool) []string {
 	s := activeSess
 	s.stopping = true
 	var errs []string
 
-	// Stop cores in parallel (worst case 2s — kill if not graceful by then).
-	// sing-box tears down its own auto_route TUN + routes + DNS hijack as it
-	// exits, so there is no host-level restore to run afterwards on Linux.
 	xrayErr, sbErr := stopChainCores(2*time.Second, asStopper(s.xray), asStopper(s.singbox))
 	if xrayErr != nil {
 		errs = append(errs, "xray.Stop: "+xrayErr.Error())
@@ -443,7 +427,14 @@ func stopActiveChainLocked() []string {
 		s.xrayAPI = nil
 	}
 
-	if len(errs) == 0 {
+	if !keepGuard && s.policy != nil && s.singbox == nil && s.xray == nil {
+		if err := s.policy.close(); err != nil {
+			errs = append(errs, "TUN policy: "+err.Error())
+		} else {
+			s.policy = nil
+		}
+	}
+	if len(errs) == 0 && !keepGuard {
 		activeSess = nil
 	}
 

@@ -8,9 +8,9 @@ package wintun
 import (
 	"crypto/md5" //nolint:gosec // deterministic GUID, not a security hash
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"os"
+	"net"
+	"strings"
 
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wintun"
@@ -34,19 +34,19 @@ func adapterGUID(name string) *windows.GUID {
 	}
 }
 
-// Create allocates (or adopts) the WinTUN adapter sing-box attaches to by
-// interface name. The GUID matches sing-tun's device-name derivation so
-// sing-box opens this adapter instead of creating a second one.
 func Create(name string) (*Adapter, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	for _, inf := range interfaces {
+		if strings.EqualFold(name, inf.Name) {
+			return nil, fmt.Errorf("interface %q already exists", name)
+		}
+	}
 	a, err := wintun.CreateAdapter(name, tunnelType, adapterGUID(name))
 	if err != nil {
-		if !errors.Is(err, os.ErrExist) && !errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
-			return nil, fmt.Errorf("wintun.CreateAdapter: %w", err)
-		}
-		a, err = wintun.OpenAdapter(name)
-		if err != nil {
-			return nil, fmt.Errorf("wintun.OpenAdapter: %w", err)
-		}
+		return nil, fmt.Errorf("wintun.CreateAdapter: %w", err)
 	}
 	return &Adapter{a: a}, nil
 }
@@ -57,7 +57,9 @@ func (a *Adapter) Close() error {
 		return nil
 	}
 	err := a.a.Close()
-	a.a = nil
+	if err == nil {
+		a.a = nil
+	}
 	return err
 }
 

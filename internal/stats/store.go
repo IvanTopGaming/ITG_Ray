@@ -130,11 +130,18 @@ func (s *Store) Prune(now time.Time, keep time.Duration) error {
 }
 
 func (s *Store) Clear() error {
-	if _, err := s.db.Exec("DELETE FROM rollup"); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec("DELETE FROM sessions")
-	return err
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("DELETE FROM rollup"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM sessions"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func periodBuckets(p Period, now time.Time, loc *time.Location) (starts []time.Time, end time.Time) {

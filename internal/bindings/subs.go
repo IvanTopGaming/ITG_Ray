@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/logging"
 	"github.com/itg-team/itg-ray/internal/server"
@@ -156,6 +157,11 @@ func NewSubsService(d SubsDeps) *SubsService {
 // The ServerView origin-resolution map is owned by AppService.GetSnapshot;
 // here we only need the raw count.
 func (s *SubsService) List() ([]hub.SubView, error) {
+	release, err := s.d.StoreLock.acquire(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	subs, err := s.d.SubStore.Load()
 	if err != nil {
 		return nil, fmt.Errorf("sub.Load: %w", err)
@@ -183,21 +189,28 @@ func (s *SubsService) Add(rawURL, userAgent string) (hub.SubView, error) {
 	// Honor the user's configured default; fall back to the package
 	// constant when settings are unavailable or unset (0).
 	interval := defaultUpdateInterval
+	explicit := false
 	if s.d.SettingsView != nil {
-		if secs := s.d.SettingsView().Subscriptions.DefaultUpdateInterval; secs > 0 {
+		settings := s.d.SettingsView().Subscriptions
+		if secs := settings.DefaultUpdateInterval; secs > 0 {
 			interval = time.Duration(secs) * time.Second
+			explicit = settings.IntervalExplicit || interval != defaultUpdateInterval
 		}
 	}
 	stored := subscription.Stored{
-		ID:             generateSubID(),
-		Name:           subscription.NameFromURL(rawURL),
-		URL:            rawURL,
-		UserAgent:      strings.TrimSpace(userAgent),
-		UpdateInterval: subscription.Duration(interval),
+		ID:              generateSubID(),
+		Name:            subscription.NameFromURL(rawURL),
+		URL:             rawURL,
+		UserAgent:       strings.TrimSpace(userAgent),
+		UpdateInterval:  subscription.Duration(interval),
+		InheritInterval: !explicit,
 	}
 	if err := func() error {
-		s.d.StoreLock.Lock()
-		defer s.d.StoreLock.Unlock()
+		unlock, err := s.d.StoreLock.acquire(context.Background())
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		subs, err := s.d.SubStore.Load()
 		if err != nil {
 			return fmt.Errorf("sub.Load: %w", err)
@@ -221,67 +234,69 @@ func (s *SubsService) Add(rawURL, userAgent string) (hub.SubView, error) {
 	return view, nil
 }
 
-// Remove deletes the subscription with the given id and rewrites the file.
-// Servers carrying the removed sub's SourceID are deliberately *not*
-// cascaded — they keep showing in the table with origin "manual" until
-// the user prunes them. Mirrors the CLI's `sub remove` semantics so the
-// two surfaces remain interchangeable.
 func (s *SubsService) Remove(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("subscription id required")
+	}
 	// The sub removal and its server cascade are one transaction: both stores
 	// are rewritten from a single consistent read, so a concurrent sync can't
 	// interleave between them and resurrect the servers being dropped.
 	serversChanged := false
 	if err := func() error {
-		s.d.StoreLock.Lock()
-		defer s.d.StoreLock.Unlock()
+		unlock, err := s.d.StoreLock.acquire(context.Background())
+		if err != nil {
+			return err
+		}
+		defer unlock()
 
 		subs, err := s.d.SubStore.Load()
 		if err != nil {
 			return fmt.Errorf("sub.Load: %w", err)
 		}
-		out := subs[:0]
+		out := make([]subscription.Stored, 0, len(subs))
 		for _, sub := range subs {
 			if sub.ID != id {
 				out = append(out, sub)
 			}
 		}
-		if err := s.d.SubStore.Save(out); err != nil {
-			return fmt.Errorf("sub.Save: %w", err)
+		if len(out) == len(subs) {
+			return errSubNotFound
 		}
-		slog.Info("sub removed", slog.String("scope", "subs"), slog.String("id", id))
-
-		// Cascade: drop the servers this subscription imported so they don't
-		// linger as orphans (mislabeled "manual", undeletable). Mirrors Edit's
-		// URL-change cleanup. Best-effort — a server-store failure here leaves
-		// the (now-orphaned) servers but the sub is already gone; not fatal.
-		if servers, lerr := s.d.ServerStore.Load(); lerr == nil {
-			kept := servers[:0]
-			removed := false
-			for _, srv := range servers {
-				if srv.SourceID == id {
-					removed = true
-					continue
-				}
-				kept = append(kept, srv)
-			}
-			if removed {
-				if serr := s.d.ServerStore.Save(kept); serr == nil {
-					serversChanged = true
-				} else {
-					slog.Warn("sub remove cascade save failed", slog.String("scope", "subs"),
-						slog.String("id", id), slog.String("err", serr.Error()))
-				}
-			}
-		} else {
-			slog.Warn("sub remove cascade load failed", slog.String("scope", "subs"),
-				slog.String("id", id), slog.String("err", lerr.Error()))
+		servers, err := s.d.ServerStore.Load()
+		if err != nil {
+			return fmt.Errorf("server.Load: %w", err)
 		}
-		return nil
+		kept := make([]server.Server, 0, len(servers))
+		for _, srv := range servers {
+			if srv.Origin == server.OriginSubscription && srv.SourceID == id {
+				continue
+			}
+			kept = append(kept, srv)
+		}
+		return datastore.Transaction(s.d.StoreLock.dir, func() error {
+			if len(kept) != len(servers) {
+				if err := s.d.ServerStore.Save(kept); err != nil {
+					return fmt.Errorf("server.Save: %w", err)
+				}
+				serversChanged = true
+			}
+			if err := s.d.SubStore.Save(out); err != nil {
+				if serversChanged {
+					err = errors.Join(err, s.d.ServerStore.Save(servers))
+				}
+				return fmt.Errorf("sub.Save: %w", err)
+			}
+			if err := s.applyRouting(id, "", ""); err != nil {
+				if s.d.StoreLock.dir == "" {
+					err = errors.Join(err, s.d.SubStore.Save(subs), s.d.ServerStore.Save(servers))
+				}
+				return err
+			}
+			return nil
+		})
 	}(); err != nil {
 		return err
 	}
-
-	s.applyRouting(id, "", "")
 
 	// Published outside the lock so a subscriber can't re-enter the stores
 	// while it is still held.
@@ -291,14 +306,11 @@ func (s *SubsService) Remove(id string) error {
 	return nil
 }
 
-func (s *SubsService) applyRouting(id, name, link string) {
+func (s *SubsService) applyRouting(id, name, link string) error {
 	if s.d.ApplyRouting == nil {
-		return
+		return nil
 	}
-	if err := s.d.ApplyRouting(id, name, link); err != nil {
-		slog.Warn("sub routing not applied", slog.String("scope", "subs"),
-			slog.String("id", id), slog.String("err", logging.RedactError(err)))
-	}
+	return s.d.ApplyRouting(id, name, link)
 }
 
 func (s *SubsService) Edit(id, rawURL, userAgent string) (hub.SubView, error) {
@@ -310,8 +322,11 @@ func (s *SubsService) Edit(id, rawURL, userAgent string) (hub.SubView, error) {
 	// Held for the whole edit: on a URL change this rewrites servers.json and
 	// subscriptions.json together, and a concurrent sync must not land between
 	// the two halves.
-	s.d.StoreLock.Lock()
-	defer s.d.StoreLock.Unlock()
+	unlock, err := s.d.StoreLock.acquire(context.Background())
+	if err != nil {
+		return hub.SubView{}, err
+	}
+	defer unlock()
 
 	subs, err := s.d.SubStore.Load()
 	if err != nil {
@@ -329,26 +344,20 @@ func (s *SubsService) Edit(id, rawURL, userAgent string) (hub.SubView, error) {
 	}
 
 	urlChanged := subs[idx].URL != rawURL
-
+	before := append([]subscription.Stored(nil), subs...)
+	servers, err := s.d.ServerStore.Load()
+	if err != nil {
+		return hub.SubView{}, fmt.Errorf("server.Load: %w", err)
+	}
+	existing := servers
 	if urlChanged {
-		// Save ordering: server.Save first, then sub.Save. If sub.Save
-		// fails after the cascade, the user keeps the old-URL sub
-		// pointing at empty server set; next SyncOne repopulates from
-		// the still-old URL. The reverse order would strand new-URL
-		// metadata against old-URL servers — harder to diagnose.
-		existing, err := s.d.ServerStore.Load()
-		if err != nil {
-			return hub.SubView{}, fmt.Errorf("server.Load: %w", err)
-		}
-		filtered := existing[:0]
+		filtered := make([]server.Server, 0, len(existing))
 		for i := range existing {
-			if existing[i].SourceID != id {
+			if existing[i].Origin != server.OriginSubscription || existing[i].SourceID != id {
 				filtered = append(filtered, existing[i])
 			}
 		}
-		if err := s.d.ServerStore.Save(filtered); err != nil {
-			return hub.SubView{}, fmt.Errorf("server.Save: %w", err)
-		}
+		servers = filtered
 		// Reset sync metadata + quota (these belong to the old URL).
 		subs[idx].LastSyncAt = time.Time{}
 		subs[idx].LastStatus = ""
@@ -357,18 +366,36 @@ func (s *SubsService) Edit(id, rawURL, userAgent string) (hub.SubView, error) {
 		subs[idx].Download = 0
 		subs[idx].Total = 0
 		subs[idx].Expire = nil
+		subs[idx].ProviderInterval = 0
 		subs[idx].URL = rawURL
 		subs[idx].Name = subscription.NameFromURL(rawURL)
 	}
 
 	subs[idx].UserAgent = strings.TrimSpace(userAgent)
-	if err := s.d.SubStore.Save(subs); err != nil {
-		return hub.SubView{}, fmt.Errorf("sub.Save: %w", err)
+	if urlChanged {
+		err = datastore.Transaction(s.d.StoreLock.dir, func() error {
+			if err := s.d.ServerStore.Save(servers); err != nil {
+				return err
+			}
+			if err := s.d.SubStore.Save(subs); err != nil {
+				return errors.Join(err, s.d.ServerStore.Save(existing))
+			}
+			if err := s.applyRouting(id, "", ""); err != nil {
+				if s.d.StoreLock.dir == "" {
+					return errors.Join(err, s.d.SubStore.Save(before), s.d.ServerStore.Save(existing))
+				}
+				return err
+			}
+			return nil
+		})
+	} else {
+		err = s.d.SubStore.Save(subs)
 	}
-
-	servers, err := s.d.ServerStore.Load()
 	if err != nil {
-		return hub.SubView{}, fmt.Errorf("server.Load: %w", err)
+		return hub.SubView{}, err
+	}
+	if urlChanged {
+		s.d.Hub.Publish(hub.Event{Name: hub.EventServersChanged})
 	}
 	slog.Info("sub edited", slog.String("scope", "subs"), slog.String("id", id))
 	return toSubViews([]subscription.Stored{subs[idx]}, serverCountBySource(servers))[0], nil
@@ -387,7 +414,7 @@ func (s *SubsService) Edit(id, rawURL, userAgent string) (hub.SubView, error) {
 // CancelSync / CancelAll; a canceled sync returns ErrSyncCanceled and leaves
 // servers.json and the sub's meta untouched.
 func (s *SubsService) SyncOne(id string) error {
-	return s.syncOne(context.Background(), id)
+	return s.SyncOneContext(context.Background(), id)
 }
 
 func (s *SubsService) CancelSync(id string) {
@@ -398,11 +425,27 @@ func (s *SubsService) CancelAll() {
 	s.cancels.cancelAll()
 }
 
-func (s *SubsService) syncOne(parent context.Context, id string) error {
+func (s *SubsService) SyncOneContext(parent context.Context, id string) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer s.cancels.track(id, cancel)()
+	release, err := datastore.LockSource(ctx, s.d.StoreLock.dir, id)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ErrSyncCanceled
+		}
+		return err
+	}
+	defer release()
+	unlock, err := s.d.StoreLock.acquire(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ErrSyncCanceled
+		}
+		return err
+	}
 	subs, err := s.d.SubStore.Load()
+	unlock()
 	if err != nil {
 		return fmt.Errorf("sub.Load: %w", err)
 	}
@@ -434,95 +477,26 @@ func (s *SubsService) syncOne(parent context.Context, id string) error {
 		meta = subscription.SyncMeta{LastUpdate: time.Now(), Status: "error", Message: logging.RedactError(syncErr)}
 	}
 
-	// Capture the upstream-fetch outcome before the Save branch may
-	// overwrite syncErr — Userinfo is meaningful exactly when the fetch
-	// itself succeeded, regardless of whether the disk write that follows
-	// it succeeds.
-	syncOK := syncErr == nil
-
 	if ctx.Err() != nil {
 		slog.Info("sub sync canceled", slog.String("scope", "subs"), slog.String("id", id))
 		return ErrSyncCanceled
 	}
 
 	s.d.StoreLock.Lock()
-	current, err := s.d.SubStore.Load()
-	if err != nil {
-		s.d.StoreLock.Unlock()
-		return fmt.Errorf("sub.Load: %w", err)
+	commit := subscription.Committer{Dir: s.d.StoreLock.dir, Subs: s.d.SubStore, Servers: s.d.ServerStore, ApplyRouting: s.d.ApplyRouting}
+	imported, applied, err := commit.Apply(ctx, *found, incoming, meta, syncErr, time.Now())
+	s.d.StoreLock.Unlock()
+	if !applied && ctx.Err() != nil {
+		return ErrSyncCanceled
 	}
-	matches := false
-	for _, sub := range current {
-		if sub.ID == id && sub.URL == input.URL {
-			matches = true
-			break
-		}
-	}
-	if !matches {
-		s.d.StoreLock.Unlock()
+	if !applied && err == nil {
 		return nil
 	}
-
-	// Local override pattern: status/msg start from meta and are explicitly
-	// overridden only when the merge-and-save fails after a successful fetch.
-	// Keeps a single UpdateMeta call site at the bottom.
 	status := meta.Status
 	msg := meta.Message
-	imported := 0
-	if syncOK {
-		// Successful fetch: reconcile against the current list and persist,
-		// counting post-merge entries belonging to this sub. importedCount is
-		// what the reducer uses to keep the badge fresh between snapshot
-		// refreshes.
-		//
-		// existing is loaded here, under the lock and after the fetch, rather
-		// than before it: a snapshot taken before a concurrent sync's Save
-		// would be stale, and writing it back would drop that sync's servers.
-		saveErr := func() error {
-			existing, lerr := s.d.ServerStore.Load()
-			if lerr != nil {
-				return fmt.Errorf("server.Load: %w", lerr)
-			}
-			merged := server.Merge(existing, incoming, id)
-			if serr := s.d.ServerStore.Save(merged); serr != nil {
-				return serr
-			}
-			for i := range merged {
-				if merged[i].SourceID == id {
-					imported++
-				}
-			}
-			return nil
-		}()
-		if saveErr != nil {
-			// Demote to error so the frontend's red badge surfaces the
-			// disk failure; the user can retry. syncErr is set so the
-			// return value reflects the disk failure too.
-			status = "error"
-			msg = fmt.Sprintf("server.Save: %v", saveErr)
-			syncErr = saveErr
-		}
-	}
-
-	// UpdateMeta is best-effort: a write failure here is intentionally
-	// swallowed so a transient meta-write hiccup does not mask the real
-	// fetch error in syncErr below. CLI truncates the message to 120
-	// bytes; mirror that so the on-disk LastMessage stays manageable.
-	// Attach Userinfo whenever the upstream fetch succeeded; the gate must
-	// be syncOK, not syncErr, since a post-fetch Save failure overwrites
-	// syncErr but does not invalidate the parsed quota.
-	var headers *subscription.Headers
-	if syncOK {
-		headers = &meta.Headers
-	}
-	if err := s.d.SubStore.UpdateMeta(id, input.URL, time.Now(), status, truncate(msg, 120), headers); err != nil {
-		slog.Warn("sub meta update failed", slog.String("scope", "subs"),
-			slog.String("id", id), slog.String("err", err.Error()))
-	}
-	s.d.StoreLock.Unlock()
-
-	if syncOK && syncErr == nil {
-		s.applyRouting(id, found.Name, meta.RoutingLink)
+	if err != nil {
+		status, msg = "error", logging.RedactError(err)
+		syncErr = errors.Join(syncErr, err)
 	}
 
 	s.d.Hub.Publish(hub.Event{
@@ -538,23 +512,22 @@ func (s *SubsService) syncOne(parent context.Context, id string) error {
 	return syncErr
 }
 
-// SyncAll refreshes every subscription concurrently, calling SyncOne on each.
-// A failure on one sub does not abort the rest — each sub's own sub:synced
-// event already carries the per-entry status, so the frontend can react
-// independently. The aggregate return is nil unless the initial Load
-// itself failed.
-//
-// Concurrency matters here: each SyncOne can spend up to syncTimeout waiting
-// on its provider, so running them in sequence made a full refresh take the
-// sum of every provider's latency. The fetches now overlap, and SyncOne's
-// store lock keeps the merges serialized.
 func (s *SubsService) SyncAll() error {
+	return s.SyncAllContext(context.Background())
+}
+
+func (s *SubsService) SyncAllContext(parent context.Context) error {
+	release, err := s.d.StoreLock.acquire(parent)
+	if err != nil {
+		return err
+	}
 	subs, err := s.d.SubStore.Load()
+	release()
 	if err != nil {
 		return fmt.Errorf("sub.Load: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer s.cancels.trackAll(cancel)()
 
@@ -562,6 +535,7 @@ func (s *SubsService) SyncAll() error {
 		mu                   sync.Mutex
 		ok, failed, canceled int
 		wg                   sync.WaitGroup
+		failures             []error
 	)
 	sem := make(chan struct{}, maxConcurrentSyncs)
 queue:
@@ -577,7 +551,7 @@ queue:
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			err := s.syncOne(ctx, sub.ID)
+			err := s.SyncOneContext(ctx, sub.ID)
 			mu.Lock()
 			defer mu.Unlock()
 			if errors.Is(err, ErrSyncCanceled) {
@@ -586,6 +560,7 @@ queue:
 			}
 			if err != nil {
 				failed++
+				failures = append(failures, fmt.Errorf("subscription %s: %s", sub.ID, logging.RedactError(err)))
 				slog.Warn("sub sync skipped", slog.String("scope", "subs"),
 					slog.String("id", sub.ID), slog.String("err", logging.RedactError(err)))
 				return
@@ -597,7 +572,7 @@ queue:
 
 	slog.Info("subs sync complete", slog.String("scope", "subs"),
 		slog.Int("ok", ok), slog.Int("failed", failed), slog.Int("canceled", canceled))
-	return nil
+	return errors.Join(failures...)
 }
 
 // validateSubURL accepts a non-empty http(s) URL with a host. We resist
@@ -638,18 +613,4 @@ func generateSubID() string {
 		return fmt.Sprintf("s%d", time.Now().UnixMilli())
 	}
 	return fmt.Sprintf("s%d-%s", time.Now().UnixMilli(), hex.EncodeToString(b[:]))
-}
-
-// truncate clips s so the result is at most n bytes, appending "…" if cut.
-// Mirrors cmd/itgray-cli/subs.go.truncate so the on-disk LastStatus shape
-// stays consistent across the two surfaces.
-func truncate(s string, n int) string {
-	const ellipsis = "…"
-	if len(s) <= n {
-		return s
-	}
-	if n <= len(ellipsis) {
-		return s[:n]
-	}
-	return s[:n-len(ellipsis)] + ellipsis
 }

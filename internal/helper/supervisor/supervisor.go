@@ -97,26 +97,21 @@ func (c *Child) Stop(grace time.Duration) error {
 	// Best-effort graceful shutdown. If the platform signal cannot be
 	// delivered (e.g. helper service without a console), kill immediately
 	// rather than burning the whole grace window for no benefit.
-	if err := signalStop(c.cmd.Process); err != nil {
-		_ = c.cmd.Process.Kill()
-		<-c.exitDone
-		return nil
+	if err := signalStop(c.cmd.Process); err == nil {
+		select {
+		case <-c.exitDone:
+			return nil
+		case <-time.After(grace):
+		}
 	}
-
+	if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("kill %s: %w", c.name, err)
+	}
 	select {
 	case <-c.exitDone:
-		c.mu.Lock()
-		err := c.exitErr
-		c.mu.Unlock()
-		if err != nil && !errors.Is(err, os.ErrProcessDone) {
-			// exit-with-non-zero is normal for an interrupted process
-			return nil
-		}
 		return nil
-	case <-time.After(grace):
-		_ = c.cmd.Process.Kill()
-		<-c.exitDone
-		return nil
+	case <-time.After(2 * time.Second):
+		return fmt.Errorf("%s did not exit after kill", c.name)
 	}
 }
 

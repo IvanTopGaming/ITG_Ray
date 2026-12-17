@@ -74,7 +74,7 @@ func TestBuildSingbox_Minimal(t *testing.T) {
 	}
 	require.True(t, tags["proxy"])
 	require.True(t, tags["direct"])
-	require.True(t, tags["block"])
+	require.False(t, tags["block"])
 
 	rt := doc["route"].(map[string]any)
 	require.Equal(t, "proxy", rt["final"])
@@ -114,7 +114,7 @@ func TestBuildSingbox_FakeIP(t *testing.T) {
 		}
 	}
 	require.NotNil(t, fakeipServer, "dns.servers must include a server with type=fakeip")
-	require.Equal(t, "198.18.0.0/15", fakeipServer["inet4_range"],
+	require.Equal(t, "198.19.0.0/16", fakeipServer["inet4_range"],
 		"fakeip server must declare inet4_range inline (not in legacy dns.fakeip)")
 	require.Nil(t, dns["fakeip"], "legacy top-level dns.fakeip block must not be emitted")
 
@@ -152,6 +152,7 @@ func TestBuildSingbox_FakeIP_RuleOrder(t *testing.T) {
 	require.Len(t, rs, 1, "1.12+ DNS rules contain only A/AAAA→fakeip; fallback moved to route.default_domain_resolver")
 	first := rs[0].(map[string]any)
 	require.Equal(t, "fakeip", first["server"], "fakeip rule must dispatch A/AAAA to fakeip server")
+	require.EqualValues(t, FakeIPTTL, first["rewrite_ttl"])
 	qts, ok := first["query_type"].([]any)
 	require.True(t, ok)
 	require.Contains(t, qts, "A")
@@ -224,7 +225,7 @@ func TestBuildSingbox_DNSFinal_NonFakeIP(t *testing.T) {
 	require.True(t, dnsServerTags(dns)[final], "dns.final must reference a tag that actually exists in dns.servers, or the config is internally inconsistent")
 }
 
-func TestBuildSingbox_TunMode_KillswitchBlock(t *testing.T) {
+func TestBuildSingbox_TunMode_RetainsDefault(t *testing.T) {
 	in := SingboxInput{
 		Mode:          ModeTun,
 		TunName:       "ITGRay-TUN",
@@ -246,12 +247,12 @@ func TestBuildSingbox_TunMode_KillswitchBlock(t *testing.T) {
 	route := doc["route"].(map[string]any)
 	// sing-box's route schema names the default outbound "final"
 	// (not "default_outbound" — the latter would fail library validation).
-	require.Equal(t, "block", route["final"],
-		"TUN mode default outbound must be block (killswitch)")
+	require.Equal(t, "proxy", route["final"])
 }
 
 func TestBuildSingbox_TunMode_LANException(t *testing.T) {
 	in := SingboxInput{
+		AllowLAN:      true,
 		Mode:          ModeTun,
 		TunName:       "ITGRay-TUN",
 		TunIPv4:       "198.18.0.1/15",
@@ -311,7 +312,7 @@ func TestBuildSingbox_SysProxy_DefaultOutboundIsProxy(t *testing.T) {
 	require.Equal(t, "proxy", route["final"])
 }
 
-func TestBuildSingbox_TunMode_CatchAllProxyBeforeFinal(t *testing.T) {
+func TestBuildSingbox_TunMode_DefaultActionIsReachable(t *testing.T) {
 	in := SingboxInput{
 		Mode:          ModeTun,
 		TunName:       "ITGRay-TUN",
@@ -320,22 +321,20 @@ func TestBuildSingbox_TunMode_CatchAllProxyBeforeFinal(t *testing.T) {
 		XraySOCKSPort: 1081,
 		Rules:         rules.Model{DefaultAction: rules.ActionProxy},
 	}
-	b, err := BuildSingbox(&in)
-	require.NoError(t, err)
-	var doc map[string]any
-	require.NoError(t, json.Unmarshal(b, &doc))
-
-	route := doc["route"].(map[string]any)
-	rs := route["rules"].([]any)
-	require.NotEmpty(t, rs)
-
-	// Last rule should be a catch-all to proxy: just {outbound: "proxy"}
-	last := rs[len(rs)-1].(map[string]any)
-	require.Equal(t, "proxy", last["outbound"])
-	// And it should NOT have any match conditions (catch-all).
-	require.Nil(t, last["domain"])
-	require.Nil(t, last["ip_cidr"])
-	require.Nil(t, last["geosite"])
+	for _, action := range []rules.Action{rules.ActionDirect, rules.ActionBlock, rules.ActionProxy} {
+		in.Rules.DefaultAction = action
+		route := routeBlock(t, &in)
+		if action == rules.ActionBlock {
+			require.NotContains(t, route, "final")
+			rs := route["rules"].([]any)
+			require.Equal(t, map[string]any{"action": "reject"}, rs[len(rs)-1])
+		} else {
+			require.Equal(t, string(action), route["final"])
+		}
+		for _, raw := range route["rules"].([]any) {
+			require.NotContains(t, raw.(map[string]any), "outbound")
+		}
+	}
 }
 
 func TestBuildSingbox_TUNEmitsMTUWhenSet(t *testing.T) {
@@ -535,15 +534,7 @@ func TestBuildSingbox_AllowLAN_TUN_NoDuplicateWithKillswitch(t *testing.T) {
 	require.Equal(t, 1, count, "expected exactly one LAN-bypass rule (TUN+killswitch+AllowLAN)")
 }
 
-// Production loads the default safety group when rules.json is absent (see
-// cmd/itgray-bridge/configbuilder.go loadRulesFromDataDir). That model
-// compiles to an {ip_cidr:[RFC1918+...], outbound:"direct"} rule. With TUN
-// mode + AllowLAN=false the killswitch path previously emitted its own
-// identical lanBypassRule(), producing two equivalent rules. Sing-box
-// evaluates the duplicate as a no-op but the config is noisy. The
-// killswitch must scan existing rules and skip the emit when an equivalent
-// rule is already present.
-func TestBuildSingbox_TUN_KillswitchDoesNotDuplicateSafetyGroupLanBypass(t *testing.T) {
+func TestBuildSingbox_TUN_DisablingLANOmitsDefaultSafetyBypass(t *testing.T) {
 	in := SingboxInput{
 		Mode:          ModeTun,
 		FakeIP:        true,
@@ -592,8 +583,7 @@ func TestBuildSingbox_TUN_KillswitchDoesNotDuplicateSafetyGroupLanBypass(t *test
 			}
 		}
 	}
-	require.Equal(t, 1, count,
-		"safety-group already emits {ip_cidr:[RFC1918+...], outbound:direct} — killswitch must not emit a duplicate")
+	require.Zero(t, count)
 }
 
 func TestBuildSingbox_IPv6Strategy_PreferV6(t *testing.T) {
@@ -649,6 +639,7 @@ func TestBuildSingbox_IPv6Strategy_EmptyFallsBackToPreferV4(t *testing.T) {
 
 func TestBuildSingbox_TunMode_HijackDNS(t *testing.T) {
 	in := SingboxInput{
+		AllowLAN:      true,
 		Mode:          ModeTun,
 		FakeIP:        true,
 		TunName:       "ITGRay-TUN",
@@ -664,21 +655,18 @@ func TestBuildSingbox_TunMode_HijackDNS(t *testing.T) {
 
 	route := doc["route"].(map[string]any)
 	rs := route["rules"].([]any)
-	require.GreaterOrEqual(t, len(rs), 3, "expect sniff + hijack-dns + LAN minimum")
-
-	// Index 0 must be sniff (B10.1/B5 carryover invariant)
-	first := rs[0].(map[string]any)
-	require.Equal(t, "sniff", first["action"])
-
-	// Index 1 must be hijack-dns
-	second := rs[1].(map[string]any)
-	require.Equal(t, "dns", second["protocol"])
-	require.Equal(t, "hijack-dns", second["action"])
-
-	// Index 2 must be LAN-direct
-	third := rs[2].(map[string]any)
-	require.Equal(t, "direct", third["outbound"])
-	cidrs := third["ip_cidr"].([]any)
+	require.GreaterOrEqual(t, len(rs), 4)
+	systemDNS := rs[0].(map[string]any)
+	require.Equal(t, "in-tun", systemDNS["inbound"])
+	require.EqualValues(t, 53, systemDNS["port"])
+	require.Equal(t, "hijack-dns", systemDNS["action"])
+	require.Equal(t, "sniff", rs[1].(map[string]any)["action"])
+	sniffedDNS := rs[2].(map[string]any)
+	require.Equal(t, "dns", sniffedDNS["protocol"])
+	require.Equal(t, "hijack-dns", sniffedDNS["action"])
+	lan := rs[3].(map[string]any)
+	require.Equal(t, "direct", lan["outbound"])
+	cidrs := lan["ip_cidr"].([]any)
 	require.Contains(t, cidrs, "192.168.0.0/16")
 }
 
@@ -708,7 +696,7 @@ func TestBuildSingbox_Fakeip_Inet6Range(t *testing.T) {
 		}
 	}
 	require.NotNil(t, fakeip)
-	require.Equal(t, "198.18.0.0/15", fakeip["inet4_range"])
+	require.Equal(t, "198.19.0.0/16", fakeip["inet4_range"])
 	require.Equal(t, "fc00::/18", fakeip["inet6_range"])
 }
 
@@ -745,6 +733,7 @@ func TestBuildSingbox_DisabledMode_BlocksIPv6(t *testing.T) {
 		TunIPv4:       "198.18.0.1/15",
 		TunIPv6:       "fdfe:dcba:9876::1/126",
 		FakeIPv6Range: "", // disabled: capture but do not tunnel
+		ClashAPI:      &ClashAPI{Port: ClashAPIPort, Secret: "secret"},
 		XraySOCKSHost: "127.0.0.1",
 		XraySOCKSPort: 1081,
 		Rules:         rules.Model{DefaultAction: rules.ActionProxy},
@@ -758,20 +747,20 @@ func TestBuildSingbox_DisabledMode_BlocksIPv6(t *testing.T) {
 	blockIdx, proxyIdx := -1, -1
 	for i, r := range routeRules {
 		m := r.(map[string]any)
-		if m["outbound"] == "block" {
-			cidr, _ := json.Marshal(m["ip_cidr"])
-			require.Equal(t, `["::/0"]`, string(cidr))
+		if m["action"] == "reject" {
+			require.Equal(t, "and", m["mode"])
+			parts := m["rules"].([]any)
+			require.Equal(t, []any{"::/0"}, parts[0].(map[string]any)["ip_cidr"])
+			require.Equal(t, true, parts[1].(map[string]any)["invert"])
 			blockIdx = i
 		}
-		if m["outbound"] == "proxy" {
-			if _, hasCidr := m["ip_cidr"]; !hasCidr {
-				proxyIdx = i // the catch-all
-			}
+		if m["clash_mode"] == "Direct" {
+			proxyIdx = i
 		}
 	}
 	require.NotEqual(t, -1, blockIdx, "expected a ::/0 → block rule in disabled mode")
-	require.NotEqual(t, -1, proxyIdx, "expected the proxy catch-all rule")
-	require.Less(t, blockIdx, proxyIdx, "block rule must precede the proxy catch-all")
+	require.NotEqual(t, -1, proxyIdx)
+	require.Less(t, blockIdx, proxyIdx, "block rule must precede Clash Direct")
 }
 
 func TestBuildSingbox_TunnelMode_NoIPv6Block(t *testing.T) {
@@ -793,7 +782,7 @@ func TestBuildSingbox_TunnelMode_NoIPv6Block(t *testing.T) {
 
 	routeRules := doc["route"].(map[string]any)["rules"].([]any)
 	for _, r := range routeRules {
-		require.NotEqual(t, "block", r.(map[string]any)["outbound"],
+		require.NotEqual(t, "reject", r.(map[string]any)["action"],
 			"tunnelling modes must not emit a ::/0 → block rule")
 	}
 }

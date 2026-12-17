@@ -41,6 +41,8 @@ func (d *Dispatcher) Register(op protocol.Op, h Handler) {
 // Serve runs one client connection until EOF or ctx cancel. Each request is
 // dispatched serially per connection; handlers may run blocking work.
 func (d *Dispatcher) Serve(ctx context.Context, conn net.Conn) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	defer conn.Close() //nolint:errcheck // close on exit; error irrelevant
 	for {
 		body, err := protocol.ReadFrame(conn, protocol.MaxFrame)
@@ -54,6 +56,9 @@ func (d *Dispatcher) Serve(ctx context.Context, conn net.Conn) {
 		if err := json.Unmarshal(body, &req); err != nil {
 			d.write(conn, protocol.NewError(0, fmt.Sprintf("invalid request: %v", err)))
 			continue
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		d.handle(ctx, conn, req)
 	}

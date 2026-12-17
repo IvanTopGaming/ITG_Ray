@@ -3,7 +3,9 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 )
 
@@ -63,6 +65,34 @@ type DNS struct {
 	Servers []string `json:"servers"` // populated when Mode == "custom"
 }
 
+const FakeIPv4Range = "198.19.0.0/16"
+const FakeIPv6Range = "fc00::/18"
+
+var synthetic4 = netip.MustParsePrefix("198.18.0.0/15")
+var synthetic6 = netip.MustParsePrefix(FakeIPv6Range)
+
+func SyntheticIP(ip netip.Addr) bool {
+	return synthetic4.Contains(ip.Unmap()) || synthetic6.Contains(ip)
+}
+
+func (d DNS) Validate() error {
+	switch d.Mode {
+	case "", "auto":
+		return nil
+	case "custom":
+		if len(d.Servers) != 1 {
+			return errors.New("custom DNS requires one DNS-over-TLS server IP (port 853)")
+		}
+		ip, err := netip.ParseAddr(d.Servers[0])
+		if err != nil || !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.Is4In6() || SyntheticIP(ip) {
+			return errors.New("custom DNS requires a unicast IP outside the TUN and FakeIP pools without a scheme, zone or port")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown DNS mode %q", d.Mode)
+	}
+}
+
 // KillSwitch toggles the soft killswitch and always-on mode.
 type KillSwitch struct {
 	Enabled  bool `json:"enabled"`
@@ -72,6 +102,7 @@ type KillSwitch struct {
 // Subscriptions holds per-app subscription defaults and identity-header
 // preferences (Tier 3.5).
 type Subscriptions struct {
+	IntervalExplicit      bool   `json:"intervalExplicit,omitempty"`
 	DefaultUpdateInterval int    `json:"defaultUpdateInterval"`
 	UserAgent             string `json:"userAgent"`
 	HWIDEnabled           bool   `json:"hwidEnabled"`
@@ -111,7 +142,7 @@ func defaults() Config {
 		General: General{Language: "en"},
 		Network: Network{
 			Mode:      "tun",
-			TUN:       TUN{IPv4CIDR: "198.18.0.1/15", IPv6CIDR: "fdfe:dcba:9876::1/126", MTU: 1500},
+			TUN:       TUN{IPv4CIDR: "198.18.0.1/30", IPv6CIDR: "fdfe:dcba:9876::1/126", MTU: 1500},
 			SysProxy:  SysProxy{HTTPPort: 8888, SOCKSPort: 1080},
 			AllowLAN:  false,
 			IPv6Mode:  "prefer-v4",
@@ -154,6 +185,9 @@ func Load(path string) (Config, error) {
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return Config{}, err
+	}
+	if c.Network.TUN.IPv4CIDR == "198.18.0.1/15" {
+		c.Network.TUN.IPv4CIDR = defaults().Network.TUN.IPv4CIDR
 	}
 	return c, nil
 }

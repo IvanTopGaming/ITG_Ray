@@ -3,6 +3,7 @@ package rules
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,11 +12,6 @@ import (
 	"github.com/itg-team/itg-ray/internal/config"
 )
 
-// Store owns the on-disk rules.json for the user-config data dir. Load
-// returns the canonical Safety + My Rules default when the file is
-// missing or corrupt — a corrupt rules.json must never block Connect.
-// Save writes atomically (tmp + rename) at 0o600 so readers never see
-// a torn document.
 type Store struct {
 	mu   sync.Mutex
 	path string
@@ -29,8 +25,6 @@ func NewStore(dataDir string) *Store {
 // Path returns the absolute file path the store reads and writes.
 func (s *Store) Path() string { return s.path }
 
-// Load reads rules.json or returns the default model when the file is
-// missing or unparsable. Atomic with respect to concurrent Save callers.
 func (s *Store) Load() (Model, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -39,18 +33,14 @@ func (s *Store) Load() (Model, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return DefaultModel(), nil
 		}
-		return DefaultModel(), nil
+		return Model{}, err
 	}
 	var m Model
 	if err := json.Unmarshal(b, &m); err != nil {
-		return DefaultModel(), nil
+		return Model{}, fmt.Errorf("rules.json: %w", err)
 	}
-	// Self-heal a corrupted/empty default action. An empty default_action
-	// makes BuildSingbox reject the whole config ("model.default_action \"\"
-	// invalid"), bricking chain bring-up. Default to proxy — the DefaultModel
-	// value — so a bad file can never block connecting.
-	if m.DefaultAction == "" {
-		m.DefaultAction = ActionProxy
+	if err := m.Validate(); err != nil {
+		return Model{}, fmt.Errorf("rules.json: %w", err)
 	}
 	return m, nil
 }
@@ -60,6 +50,9 @@ func (s *Store) Load() (Model, error) {
 func (s *Store) Save(m Model) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := m.Validate(); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(m.SourceGroupsLast(), "", "  ")
 	if err != nil {
 		return err

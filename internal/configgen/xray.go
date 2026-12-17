@@ -2,6 +2,7 @@ package configgen
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/itg-team/itg-ray/internal/vless"
 )
@@ -45,6 +46,21 @@ func ExtraTag(serverID string) string {
 // BuildXray emits an xray-core config: SOCKS5 inbound on 127.0.0.1:SocksPort,
 // VLESS outbound configured for the given server (Reality/TLS/None + transport).
 func BuildXray(in *XrayInput) ([]byte, error) {
+	check := func(server *vless.Config, ip string) error {
+		if _, err := server.Normalize(); err != nil {
+			return err
+		}
+		return server.ValidatePeer(ip)
+	}
+	if err := check(&in.Server, in.ServerIP); err != nil {
+		return nil, fmt.Errorf("main outbound: %w", err)
+	}
+	for i := range in.Extra {
+		x := &in.Extra[i]
+		if err := check(&x.Server, x.ServerIP); err != nil {
+			return nil, fmt.Errorf("outbound %s: %w", x.Tag, err)
+		}
+	}
 	inbounds := []map[string]any{
 		{
 			"tag":      "socks-in",
@@ -156,8 +172,13 @@ func buildStream(c *vless.Config) map[string]any {
 	case vless.SecurityTLS:
 		ss["security"] = "tls"
 		tls := map[string]any{
-			"serverName":    orDefaultStr(c.SNI, c.Address),
-			"allowInsecure": c.AllowInsecure,
+			"serverName": orDefaultStr(c.SNI, c.Address),
+		}
+		if c.PinnedPeerCertSHA256 != "" {
+			tls["pinnedPeerCertSha256"] = c.PinnedPeerCertSHA256
+		}
+		if c.VerifyPeerCertByName != "" {
+			tls["verifyPeerCertByName"] = c.VerifyPeerCertByName
 		}
 		if c.Fingerprint != "" {
 			tls["fingerprint"] = c.Fingerprint
@@ -194,16 +215,7 @@ func buildStream(c *vless.Config) map[string]any {
 		}
 		ss["xhttpSettings"] = xs
 	case vless.TransportMKCP:
-		ss["kcpSettings"] = map[string]any{
-			"header": map[string]any{"type": orDefaultStr(c.HeaderType, "none")},
-			"seed":   c.Seed,
-		}
-	case vless.TransportQUIC:
-		ss["quicSettings"] = map[string]any{
-			"security": c.QUICSec,
-			"key":      c.QUICKey,
-			"header":   map[string]any{"type": orDefaultStr(c.HeaderType, "none")},
-		}
+		ss["kcpSettings"] = map[string]any{}
 	case vless.TransportTCP:
 		if c.HeaderType == "http" {
 			ss["tcpSettings"] = map[string]any{

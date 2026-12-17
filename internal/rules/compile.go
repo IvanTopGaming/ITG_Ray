@@ -7,6 +7,7 @@ package rules
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -25,19 +26,15 @@ type CompileOptions struct {
 	Mark        bool
 }
 
-func MarkerInbound(ruleID string) string { return "itg-rule-" + ruleID }
-
-func BlockOutbound(ruleID string) string { return "block-" + ruleID }
+func MarkerInbound(ruleID string) string { return "itg-rule-" + url.PathEscape(ruleID) }
 
 func CompileOpts(m Model, o CompileOptions) ([]byte, error) {
 	outboundFor := o.OutboundFor
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
-	doc := map[string]any{
-		"final": string(m.DefaultAction),
-	}
-	var out []map[string]any
+	doc := map[string]any{}
+	out := []map[string]any{}
 	for gi := range m.Groups {
 		if !m.Groups[gi].Enabled {
 			continue
@@ -59,25 +56,29 @@ func CompileOpts(m Model, o CompileOptions) ([]byte, error) {
 			out = append(out, compiled)
 		}
 	}
-	if len(out) > 0 {
-		doc["rules"] = out
+	if m.DefaultAction == ActionBlock {
+		out = append(out, map[string]any{"action": "reject"})
 	} else {
-		doc["rules"] = []map[string]any{}
+		doc["final"] = string(m.DefaultAction)
 	}
+	doc["rules"] = out
 	return json.Marshal(doc)
 }
 
 func compileRule(r *Rule) map[string]any {
-	rule := map[string]any{"outbound": string(r.Action)}
+	rule := map[string]any{}
 
 	if len(r.Conditions.Processes) > 0 {
 		rule["process_name"] = toAny(r.Conditions.Processes)
 	}
-	if len(r.Conditions.IPCIDRs) > 0 {
-		rule["ip_cidr"] = toAny(r.Conditions.IPCIDRs)
-	}
-	if len(r.Conditions.Protocols) > 0 {
-		rule["network"] = toAny(r.Conditions.Protocols)
+	var networks, protocols []string
+	for _, p := range r.Conditions.Protocols {
+		switch p {
+		case "tcp", "udp", "icmp":
+			networks = append(networks, p)
+		default:
+			protocols = append(protocols, p)
+		}
 	}
 
 	var singles []any
@@ -126,8 +127,37 @@ func compileRule(r *Rule) map[string]any {
 	set("domain_suffix", suffix)
 	set("domain_keyword", keyword)
 	set("domain_regex", regex)
-	set("rule_set", ruleset)
-
+	var parts []map[string]any
+	if len(rule) > 0 {
+		parts = append(parts, rule)
+	}
+	if len(r.Conditions.IPCIDRs) > 0 {
+		parts = append(parts, map[string]any{"ip_cidr": toAny(r.Conditions.IPCIDRs)})
+	}
+	if len(ruleset) > 0 {
+		parts = append(parts, map[string]any{"rule_set": ruleset})
+	}
+	switch {
+	case len(networks) > 0 && len(protocols) > 0:
+		parts = append(parts, map[string]any{
+			"type": "logical", "mode": "or",
+			"rules": []any{map[string]any{"network": networks}, map[string]any{"protocol": protocols}},
+		})
+	case len(networks) > 0:
+		parts = append(parts, map[string]any{"network": networks})
+	case len(protocols) > 0:
+		parts = append(parts, map[string]any{"protocol": protocols})
+	}
+	if len(parts) == 1 {
+		rule = parts[0]
+	} else {
+		rule = map[string]any{"type": "logical", "mode": "and", "rules": parts}
+	}
+	if r.Action == ActionBlock {
+		rule["action"] = "reject"
+	} else {
+		rule["outbound"] = string(r.Action)
+	}
 	return rule
 }
 
@@ -140,20 +170,16 @@ func toAny[T any](in []T) []any {
 }
 
 func markRule(r *Rule, compiled map[string]any) map[string]any {
-	outbound := compiled["outbound"]
-	if r.Action == ActionBlock {
-		outbound = BlockOutbound(r.ID)
+	marked := map[string]any{
+		"type":  "logical",
+		"mode":  "or",
+		"rules": []any{compiled, map[string]any{"inbound": []any{MarkerInbound(r.ID)}}},
 	}
-	inner := make(map[string]any, len(compiled))
-	for k, v := range compiled {
-		if k != "outbound" {
-			inner[k] = v
+	for _, k := range []string{"action", "outbound"} {
+		if v, ok := compiled[k]; ok {
+			marked[k] = v
+			delete(compiled, k)
 		}
 	}
-	return map[string]any{
-		"type":     "logical",
-		"mode":     "or",
-		"rules":    []any{inner, map[string]any{"inbound": []any{MarkerInbound(r.ID)}}},
-		"outbound": outbound,
-	}
+	return marked
 }

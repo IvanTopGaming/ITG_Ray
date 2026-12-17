@@ -21,7 +21,9 @@ func TestFrame_RoundTrip(t *testing.T) {
 func TestFrame_RejectsOversize(t *testing.T) {
 	var buf bytes.Buffer
 	huge := strings.Repeat("a", 1<<20+1)
-	require.NoError(t, WriteFrame(&buf, []byte(huge)))
+	require.ErrorContains(t, WriteFrame(&buf, []byte(huge)), "frame too large")
+	require.Empty(t, buf.Bytes())
+	buf.Write([]byte{0x00, 0x10, 0x00, 0x01})
 	_, err := ReadFrame(&buf, 1<<20)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "frame too large")

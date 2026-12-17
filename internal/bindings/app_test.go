@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/itg-team/itg-ray/internal/chainctl"
+	"github.com/itg-team/itg-ray/internal/config"
 	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/subscription"
@@ -48,6 +49,59 @@ type fakeChain struct {
 
 func (f fakeChain) Status() (hub.ChainStatus, *server.Server, chainctl.Mode) {
 	return f.status, f.srv, f.mode
+}
+
+type snapshotSession struct {
+	fakeChain
+	info chainctl.SessionInfo
+}
+
+func (s snapshotSession) SessionStatus() (hub.ChainStatus, *server.Server, chainctl.Mode, chainctl.SessionInfo) {
+	return s.status, s.srv, s.mode, s.info
+}
+
+func TestServerViewDistinguishesUnlinkedSubscription(t *testing.T) {
+	views := toServerViews([]server.Server{
+		{ID: "orphan", Origin: server.OriginSubscription, SourceID: "retired"},
+		{ID: "local", Origin: server.OriginManual},
+		{ID: "live", Origin: server.OriginSubscription, SourceID: "known"},
+	}, map[string]string{"known": "Demo"})
+	require.Equal(t, "retired", views[0].Origin)
+	require.Equal(t, "subscription", views[0].OriginType)
+	require.Equal(t, "manual", views[1].Origin)
+	require.Equal(t, "manual", views[1].OriginType)
+	require.Equal(t, "Demo", views[2].Origin)
+	require.Equal(t, "subscription", views[2].OriginType)
+}
+
+func TestSnapshotShowsPendingChanges(t *testing.T) {
+	dir := t.TempDir()
+	applied := config.Revision{Rules: "v1", Network: "v1"}
+	saved := applied
+	app := NewAppService(&AppDeps{
+		DataDir: dir, ServerStore: fileServerStore{filepath.Join(dir, "servers.json")},
+		SubStore:     subscription.FileStore{Path: filepath.Join(dir, "subscriptions.json")},
+		ConfigViewer: fakeConfigViewer{},
+		Chain: snapshotSession{fakeChain: fakeChain{status: hub.StatusConnected, mode: chainctl.ModeTUN},
+			info: chainctl.SessionInfo{ID: "owned", ServerID: "demo", Revision: applied, GuardActive: true, LastConfirmedAt: 42}},
+		SavedRevision: func(_ []server.Server, id string) (config.Revision, error) {
+			require.Equal(t, "demo", id)
+			return saved, nil
+		},
+	})
+	snap, err := app.GetSnapshot()
+	require.NoError(t, err)
+	require.False(t, snap.Session.ReconnectRequired)
+	require.True(t, snap.Session.LocalReady)
+	require.Zero(t, snap.Session.LastProxyDownlinkAt)
+	saved.Rules = "v2"
+	snap, err = app.GetSnapshot()
+	require.NoError(t, err)
+	require.True(t, snap.Session.GuardActive)
+	require.True(t, snap.Session.ReconnectRequired)
+	require.Equal(t, applied.ID(), snap.Session.AppliedRevision)
+	require.Equal(t, saved.ID(), snap.Session.SavedRevision)
+	require.Equal(t, []string{"rules"}, snap.Session.PendingChanges)
 }
 
 func TestAppService_GetSnapshot_Empty(t *testing.T) {

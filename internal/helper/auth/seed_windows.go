@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/itg-team/itg-ray/internal/config"
 )
 
 // Seed writes the SID into AllowedSIDFile, replacing prior contents.
@@ -17,7 +19,7 @@ func Seed(sid string) error {
 	}
 	content := fmt.Sprintf("# ITG Ray helper allow-list — managed by itgray-cli helper install\n%s\n", strings.TrimSpace(sid))
 	//nolint:gosec // SID list is a public allow-list — read access is intended for diagnostic tools
-	return os.WriteFile(AllowedSIDFile, []byte(content), 0o644)
+	return config.WriteAtomic(AllowedSIDFile, []byte(content), 0o644)
 }
 
 // Load reads and parses AllowedSIDFile.

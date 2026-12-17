@@ -3,6 +3,7 @@
 package bindings
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/itg-team/itg-ray/internal/chainctl"
 	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/subscription"
@@ -66,12 +68,13 @@ type NetworkLoader func() (config.Network, error)
 
 // AppDeps groups the dependencies passed in from main.go.
 type AppDeps struct {
-	DataDir      string
-	Hub          *hub.Hub
-	Version      string
-	ServerStore  ServerStore
-	SubStore     SubStore
-	HelperProber HelperProber // closure that returns helper state ("running"|"stopped"|"missing")
+	SavedRevision func([]server.Server, string) (config.Revision, error)
+	DataDir       string
+	Hub           *hub.Hub
+	Version       string
+	ServerStore   ServerStore
+	SubStore      SubStore
+	HelperProber  HelperProber // closure that returns helper state ("running"|"stopped"|"missing")
 	// Chain is the source of live status/server/mode for GetSnapshot. Nil
 	// is tolerated (yields StatusIdle / Mode("tun")); production wiring
 	// guarantees non-nil.
@@ -120,25 +123,58 @@ func idleModeFromSettings(m string) chainctl.Mode {
 
 // GetSnapshot collects the current app state into a Snapshot DTO.
 func (a *AppService) GetSnapshot() (hub.Snapshot, error) {
+	unlock, err := datastore.Acquire(context.Background(), a.d.DataDir)
+	if err != nil {
+		return hub.Snapshot{}, err
+	}
 	servers, err := a.d.ServerStore.Load()
 	if err != nil {
+		unlock()
 		return hub.Snapshot{}, fmt.Errorf("server.Load: %w", err)
 	}
 	subs, err := a.d.SubStore.Load()
 	if err != nil {
+		unlock()
 		return hub.Snapshot{}, fmt.Errorf("sub.Load: %w", err)
 	}
 	settings, err := a.d.ConfigViewer.View()
 	if err != nil {
+		unlock()
 		return hub.Snapshot{}, fmt.Errorf("settings.View: %w", err)
 	}
 
 	st := hub.StatusIdle
 	mode := idleModeFromSettings(settings.Network.DefaultMode)
 	var current *hub.ServerView
+	var session *hub.SessionView
 	if a.d.Chain != nil {
 		var srv *server.Server
-		st, srv, mode = a.d.Chain.Status()
+		if controller, ok := a.d.Chain.(interface {
+			SessionStatus() (hub.ChainStatus, *server.Server, chainctl.Mode, chainctl.SessionInfo)
+		}); ok {
+			var info chainctl.SessionInfo
+			st, srv, mode, info = controller.SessionStatus()
+			if st != hub.StatusIdle || info.Unavailable {
+				session = &hub.SessionView{
+					ID: info.ID, ServerID: info.ServerID, LastConfirmedAt: info.LastConfirmedAt, ConnectedAt: info.ConnectedAt,
+					StatusUnavailable: info.Unavailable, CleanupPending: info.CleanupPending,
+					LocalReady: st == hub.StatusConnected && !info.Unavailable, LastProxyDownlinkAt: info.LastProxyDownlinkAt,
+					GuardActive: info.GuardActive, AppliedRevision: info.Revision.ID(),
+				}
+				if st == hub.StatusConnected && a.d.SavedRevision != nil {
+					saved, err := a.d.SavedRevision(servers, info.ServerID)
+					if err != nil {
+						session.PendingChanges = []string{"unreadable"}
+					} else {
+						session.SavedRevision = saved.ID()
+						session.PendingChanges = info.Revision.Changes(saved)
+					}
+					session.ReconnectRequired = len(session.PendingChanges) > 0
+				}
+			}
+		} else {
+			st, srv, mode = a.d.Chain.Status()
+		}
 		if mode == "" {
 			mode = idleModeFromSettings(settings.Network.DefaultMode)
 		}
@@ -148,8 +184,9 @@ func (a *AppService) GetSnapshot() (hub.Snapshot, error) {
 			current = &view
 		}
 	}
-
+	unlock()
 	return hub.Snapshot{
+		Session:       session,
 		Status:        st,
 		CurrentServer: current,
 		Mode:          string(mode),
@@ -183,26 +220,36 @@ func toServerViews(in []server.Server, originByID map[string]string) []hub.Serve
 		if s.LatencyMS != nil {
 			latency = *s.LatencyMS
 		}
-		origin := originByID[s.SourceID]
-		if origin == "" {
-			// Manual entries have empty SourceID; subscription entries with an
-			// unknown SourceID also fall through to "manual" as a safe label.
-			origin = "manual"
+		originType := s.Origin
+		if originType == "" {
+			originType = server.OriginManual
+			if s.SourceID != "" {
+				originType = server.OriginSubscription
+			}
+		}
+		origin := string(originType)
+		if originType == server.OriginSubscription {
+			if label := originByID[s.SourceID]; label != "" {
+				origin = label
+			} else if s.SourceID != "" {
+				origin = s.SourceID
+			}
 		}
 		country, displayName := extractLeadingFlagEmoji(s.Name)
 		out = append(out, hub.ServerView{
-			ID:        s.ID,
-			Name:      displayName,
-			Country:   country, // From flag-emoji prefix in name; geo-IP enrichment (plan-c-geoip) can override later.
-			Address:   hostPort(s.Vless.Address, s.Vless.Port),
-			Transport: s.Vless.Transport.String(),
-			Security:  s.Vless.Security.String(),
-			LatencyMs: latency,
-			Origin:    origin,
-			Favorite:  s.Favorite,
-			Tags:      append([]string(nil), s.Tags...),
-			URI:       s.Vless.URL(),
-			SourceID:  s.SourceID,
+			ID:         s.ID,
+			Name:       displayName,
+			Country:    country, // From flag-emoji prefix in name; geo-IP enrichment (plan-c-geoip) can override later.
+			Address:    hostPort(s.Vless.Address, s.Vless.Port),
+			Transport:  s.Vless.Transport.String(),
+			Security:   s.Vless.Security.String(),
+			LatencyMs:  latency,
+			Origin:     origin,
+			OriginType: string(originType),
+			Favorite:   s.Favorite,
+			Tags:       append([]string(nil), s.Tags...),
+			URI:        s.Vless.URL(),
+			SourceID:   s.SourceID,
 		})
 	}
 	return out
@@ -216,7 +263,7 @@ func toSubViews(in []subscription.Stored, serverCount map[string]int) []hub.SubV
 			ID:              s.ID,
 			Name:            s.DisplayName(),
 			URL:             s.URL,
-			UpdateInterval:  int(time.Duration(s.UpdateInterval) / time.Second),
+			UpdateInterval:  int(s.Interval(0) / time.Second),
 			LastSyncAt:      s.LastSyncAt,
 			LastSyncStatus:  s.LastStatus,
 			LastSyncMessage: s.LastMessage,

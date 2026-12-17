@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"net"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -68,7 +69,9 @@ type Collector struct {
 	now        func() time.Time
 	started    time.Time
 
+	writeMu      sync.Mutex
 	mu           sync.Mutex
+	generation   uint64
 	prev         map[string]connState
 	prevTotals   connState
 	totalsKnown  bool
@@ -93,7 +96,8 @@ func NewCollector(src ConnSource, store *Store, mainServer func() string, now fu
 
 var (
 	markerRe   = regexp.MustCompile(`inbound=itg-rule-([^\s)\]]+)`)
-	blockRe    = regexp.MustCompile(`outbound/block\[block-([^\]]+)\]: blocked connection`)
+	blockRe    = regexp.MustCompile(`outbound/block\[block(?:-([^\]]+))?\]: blocked (?:packet )?connection\b`)
+	rejectRe   = regexp.MustCompile(`^(?:\[\d+ [\d.ms]+\] )?router: (?:pre-)?match\[\d+\](?: (.*))? => reject$`)
 	logStampRe = regexp.MustCompile(`([+-]\d{4}) (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})`)
 	procUserRe = regexp.MustCompile(`\s+\([^)]*\)$`)
 )
@@ -112,13 +116,34 @@ func AppName(processPath string) string {
 }
 
 func RuleIDFromClash(rule string) string {
-	if m := markerRe.FindStringSubmatch(rule); m != nil {
-		return m[1]
+	if idx := strings.LastIndex(rule, "inbound=itg-rule-"); idx >= 0 {
+		if m := markerRe.FindStringSubmatch(rule[idx:]); m != nil {
+			if id, err := url.PathUnescape(m[1]); err == nil {
+				return id
+			}
+			return m[1]
+		}
 	}
 	if rule == "final" || strings.HasPrefix(rule, " => ") {
 		return "final"
 	}
 	return ""
+}
+
+func (c *Collector) OnReject(payload string) {
+	m := rejectRe.FindStringSubmatch(payload)
+	if m == nil {
+		return
+	}
+	id := RuleIDFromClash(m[1])
+	if m[1] == "" {
+		id = "final"
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionOpen {
+		c.addPending(c.now(), Dims{RuleID: id, Route: "block"}, Delta{Conns: 1})
+	}
 }
 
 func RegistrableDomain(host string) string {
@@ -159,10 +184,16 @@ func (c *Collector) addPending(at time.Time, d Dims, delta Delta) {
 }
 
 func (c *Collector) Tick(ctx context.Context) {
+	c.mu.Lock()
+	generation := c.generation
+	c.mu.Unlock()
 	snap, err := c.src.Connections(ctx)
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if generation != c.generation || ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		c.live = nil
 		c.lastTick = time.Time{}
@@ -255,12 +286,19 @@ func (c *Collector) OnLogLine(source, message string) {
 		return
 	}
 	at, err := time.Parse("-0700 2006-01-02 15:04:05", ts[1]+" "+ts[2])
-	if err != nil || at.Before(c.started.Truncate(time.Second)) {
+	if err != nil {
 		return
 	}
 	c.mu.Lock()
-	c.addPending(at, Dims{RuleID: m[1], Route: "block"}, Delta{Conns: 1})
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if at.Before(c.started.Truncate(time.Second)) {
+		return
+	}
+	id := m[1]
+	if id == "" {
+		id = "final"
+	}
+	c.addPending(at, Dims{RuleID: id, Route: "block"}, Delta{Conns: 1})
 }
 
 func (c *Collector) Live() []LiveConn {
@@ -270,6 +308,8 @@ func (c *Collector) Live() []LiveConn {
 }
 
 func (c *Collector) Flush() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	c.mu.Lock()
 	pending := c.pending
 	c.pending = map[pendingKey]Delta{}
@@ -292,6 +332,23 @@ func (c *Collector) Flush() error {
 	return nil
 }
 
+func (c *Collector) Clear() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.store.Clear(); err != nil {
+		return err
+	}
+	c.generation++
+	clear(c.pending)
+	c.started = c.now()
+	if c.sessionOpen {
+		c.sessionStart = c.started
+	}
+	return nil
+}
+
 func (c *Collector) SessionStart(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -303,9 +360,18 @@ func (c *Collector) SessionStart(t time.Time) {
 }
 
 func (c *Collector) SessionEnd(t time.Time) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	c.mu.Lock()
 	start, open := c.sessionStart, c.sessionOpen
 	c.sessionOpen = false
+	c.sessionStart = time.Time{}
+	c.generation++
+	c.live = nil
+	clear(c.prev)
+	c.lastTick = time.Time{}
+	c.prevTotals = connState{}
+	c.totalsKnown = false
 	c.mu.Unlock()
 	if open {
 		_ = c.store.AddSession(start, t)

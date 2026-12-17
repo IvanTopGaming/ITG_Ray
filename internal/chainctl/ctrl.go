@@ -42,7 +42,7 @@ const defaultTunName = "ITGRay-TUN"
 // tests can verify ordering and rollback. helper_adapter.go translates
 // this surface to whatever the real client offers.
 type HelperClient interface {
-	StartChain(ctx context.Context, singboxJSON, xrayJSON []byte, mode Mode) error
+	StartChain(ctx context.Context, singboxJSON, xrayJSON []byte, mode Mode, opts SessionOptions) error
 	StopChain(ctx context.Context) error
 	TunCreate(ctx context.Context, name, cidr string) error
 	TunDestroy(ctx context.Context) error
@@ -58,6 +58,12 @@ type HelperClient interface {
 // fields chainctl actually consumes (running flag for crash detection,
 // byte counters for speed computation, last error message).
 type ChainState struct {
+	SessionID      string
+	Revision       config.Revision
+	ConnectedAt    int64
+	ServerID       string
+	Mode           Mode
+	GuardActive    bool
 	CleanupPending bool
 	Running        bool
 	UpBytes        uint64
@@ -72,10 +78,27 @@ type ServerStore interface {
 	Get(id string) (*server.Server, error)
 }
 
-// ConfigBuilder produces the singbox+xray JSON pair for a given server,
-// mode, and live network config. Injected so tests can stub it out without
-// dragging the full configgen / vless stack into fixtures.
-type ConfigBuilder func(srv *server.Server, mode Mode, net config.Network) (singboxJSON, xrayJSON []byte, err error)
+type Plan struct {
+	PeerDomains   map[string]string
+	Network       config.Network
+	KillSwitch    config.KillSwitch
+	Revision      config.Revision
+	Singbox, Xray []byte
+}
+
+type ConfigBuilder func(context.Context, *server.Server, Mode) (Plan, error)
+
+type SessionInfo struct {
+	ID                  string
+	ServerID            string
+	Revision            config.Revision
+	ConnectedAt         int64
+	LastConfirmedAt     int64
+	LastProxyDownlinkAt int64
+	CleanupPending      bool
+	GuardActive         bool
+	Unavailable         bool
+}
 
 // Deps is the constructor input.
 type Deps struct {
@@ -120,6 +143,7 @@ func networkSettingsView(n config.Network) map[string]any {
 		"httpPort":    n.SysProxy.HTTPPort,
 		"allowLan":    n.AllowLAN,
 		"ipv6Mode":    n.IPv6Mode,
+		"geoSource":   map[string]any{"preset": n.GeoSource.Preset, "customURL": n.GeoSource.CustomURL},
 		"dns": map[string]any{
 			"mode":    n.DNS.Mode,
 			"servers": n.DNS.Servers,
@@ -131,10 +155,17 @@ func networkSettingsView(n config.Network) map[string]any {
 type Controller struct {
 	d              Deps
 	mu             sync.Mutex
-	opMu           sync.Mutex
+	operation      chan struct{}
+	teardown       <-chan error
 	cancel         context.CancelFunc
 	cleanupPending bool
 	cleanupMode    Mode
+	proxyPending   bool
+	connecting     bool
+	disconnecting  bool
+	workerDone     chan struct{}
+	guardActive    bool
+	session        SessionInfo
 	current        *server.Server
 	mode           Mode
 	prevUp         uint64
@@ -164,7 +195,23 @@ func New(d *Deps) *Controller {
 	if d.KillSwitch == nil {
 		d.KillSwitch = DefaultKillSwitchLoader()
 	}
-	return &Controller{d: *d}
+	return &Controller{d: *d, operation: make(chan struct{}, 1)}
+}
+
+func (c *Controller) begin(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case c.operation <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Controller) end() {
+	<-c.operation
 }
 
 // Start launches a connect attempt asynchronously. State changes flow via
@@ -172,24 +219,90 @@ func New(d *Deps) *Controller {
 // arrives through events. Calling Start while already connected returns an
 // error — caller should Stop first.
 func (c *Controller) Start(ctx context.Context, serverID string, mode Mode) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	if err := c.begin(ctx); err != nil {
+		return err
+	}
+	defer c.end()
+	return c.start(ctx, serverID, mode)
+}
+
+func (c *Controller) Reconnect(ctx context.Context, serverID string, mode Mode) error {
+	if err := c.begin(ctx); err != nil {
+		return err
+	}
+	defer c.end()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mode != ModeTUN && mode != ModeSysProxy {
+		return fmt.Errorf("chainctl: invalid mode %q", mode)
+	}
+	if serverID == "" {
+		st, srv, activeMode := c.Status()
+		if st != hub.StatusConnected || srv == nil {
+			return errors.New("chainctl: no active connection to switch")
+		}
+		if activeMode == mode {
+			return nil
+		}
+		serverID = srv.ID
+	}
+	srv, err := c.d.ServerStore.Get(serverID)
+	if err != nil {
+		return err
+	}
+	if srv == nil || srv.Disabled {
+		return errors.New("chainctl: missing or disabled server")
+	}
+	if err := c.stop(ctx); err != nil {
+		return err
+	}
+	return c.start(ctx, serverID, mode)
+}
+
+func (c *Controller) start(ctx context.Context, serverID string, mode Mode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.teardown != nil {
+		return errors.New("chainctl: finish disconnecting the previous session before reconnecting")
+	}
+	if mode != ModeTUN && mode != ModeSysProxy {
+		return fmt.Errorf("chainctl: invalid mode %q", mode)
+	}
 	c.mu.Lock()
 	if c.cancel != nil {
 		c.mu.Unlock()
 		return fmt.Errorf("chainctl: already connected")
 	}
+	if c.cleanupPending && c.cleanupMode != ModeSysProxy {
+		c.mu.Unlock()
+		return fmt.Errorf("chainctl: disconnect the previous session before reconnecting")
+	}
+	c.mu.Unlock()
 	srv, err := c.d.ServerStore.Get(serverID)
 	if err != nil {
-		c.mu.Unlock()
 		return err
 	}
 	if srv == nil {
-		c.mu.Unlock()
 		return fmt.Errorf("chainctl: server %q not found", serverID)
 	}
-
+	if srv.Disabled {
+		return errors.New("chainctl: selected server disabled")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
 	if c.cleanupPending {
+		if c.workerDone != nil {
+			select {
+			case <-c.workerDone:
+			default:
+				c.mu.Unlock()
+				return errors.New("chainctl: previous session is stopping")
+			}
+		}
 		c.mu.Unlock()
 		c.wg.Wait()
 		c.mu.Lock()
@@ -201,6 +314,13 @@ func (c *Controller) Start(ctx context.Context, serverID string, mode Mode) erro
 	// this attempt with a single cancel() call.
 	connectCtx, cancel := context.WithCancel(context.Background())
 	c.cancel = cancel
+	c.connecting = true
+	c.proxyPending = c.cleanupPending && c.cleanupMode == ModeSysProxy && mode == ModeTUN
+	c.guardActive = false
+	attempt := newSessionID()
+	c.session = SessionInfo{ID: attempt, ServerID: srv.ID}
+	done := make(chan struct{})
+	c.workerDone = done
 	c.current = srv
 	c.mode = mode
 	c.prevAt = time.Now()
@@ -211,12 +331,13 @@ func (c *Controller) Start(ctx context.Context, serverID string, mode Mode) erro
 
 	c.d.Hub.Publish(hub.Event{
 		Name:    hub.EventVPNStatus,
-		Payload: map[string]any{"status": string(hub.StatusConnecting)},
+		Payload: map[string]any{"status": string(hub.StatusConnecting), "serverId": srv.ID, "mode": string(mode), "sessionId": attempt},
 	})
 
 	go func() {
 		defer c.wg.Done()
-		effectiveMode, net, err := c.bringUp(connectCtx, srv, mode)
+		defer close(done)
+		effectiveMode, net, err := c.bringUp(connectCtx, srv, mode, attempt)
 		// Capture before this goroutine's own error path (below) calls
 		// cancel() itself — at this point a non-nil Err() can only mean
 		// Stop() canceled connectCtx out from under us while bringUp was
@@ -242,22 +363,28 @@ func (c *Controller) Start(ctx context.Context, serverID string, mode Mode) erro
 		if err != nil {
 			slog.Error("chain connect failed", slog.String("scope", "chainctl"),
 				slog.String("mode", string(mode)), slog.String("err", logging.RedactError(err)))
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if connectCtx.Err() != nil || c.cancel == nil {
+				return
+			}
 			c.d.Hub.Publish(hub.Event{
 				Name: hub.EventChainError,
 				Payload: map[string]any{
 					"kind":    "bringup_failed",
-					"message": err.Error(),
+					"message": logging.RedactError(err),
 				},
 			})
 			cancel()
-			c.mu.Lock()
 			c.cancel = nil
+			c.connecting = false
 			c.current = nil
 			status := hub.StatusIdle
 			if c.cleanupPending {
 				status = hub.StatusError
+			} else {
+				c.session = SessionInfo{}
 			}
-			c.mu.Unlock()
 			c.d.Hub.Publish(hub.Event{
 				Name:    hub.EventVPNStatus,
 				Payload: map[string]any{"status": string(status)},
@@ -265,36 +392,56 @@ func (c *Controller) Start(ctx context.Context, serverID string, mode Mode) erro
 			return
 		}
 		c.mu.Lock()
-		pending := c.cleanupPending
-		previousMode := c.cleanupMode
+		restoreProxy := c.proxyPending
 		c.mu.Unlock()
 		var cleanupErr error
-		if pending && previousMode == ModeSysProxy && effectiveMode != ModeSysProxy {
+		if restoreProxy {
 			cleanupErr = c.clearSysproxyBestEffort("chainctl reconnect")
 		}
-		if cleanupErr == nil {
-			c.mu.Lock()
-			c.cleanupPending = false
-			c.mu.Unlock()
-		}
+		now := time.Now()
 		if err := saveSession(c.d.DataDir, sessionRecord{
 			ServerID: srv.ID,
 			Mode:     string(effectiveMode),
-			At:       time.Now(),
+			At:       now,
 		}); err != nil {
 			slog.Warn("chainctl session persist failed", slog.String("scope", "chainctl"),
 				slog.String("err", logging.RedactError(err)))
 		}
+		c.mu.Lock()
+		if connectCtx.Err() != nil || c.cancel == nil {
+			c.mu.Unlock()
+			return
+		}
+		c.connecting = false
+		c.cleanupPending = cleanupErr != nil
+		c.proxyPending = cleanupErr != nil
+		c.session.LastConfirmedAt = now.UnixMilli()
+		c.session.ConnectedAt = now.UnixMilli()
+		if cleanupErr != nil {
+			cancel()
+			c.cancel = nil
+			c.current = nil
+			c.cleanupMode = effectiveMode
+			c.publishProxyError(attempt, cleanupErr)
+			c.publishCleanupPending(attempt, c.guardActive)
+			c.mu.Unlock()
+			return
+		}
 		c.d.Hub.Publish(hub.Event{
 			Name: hub.EventVPNStatus,
 			Payload: map[string]any{
-				"status":      string(hub.StatusConnected),
-				"serverId":    srv.ID,
-				"mode":        string(effectiveMode),
-				"network":     networkSettingsView(net),
-				"connectedAt": time.Now().UnixMilli(),
+				"status":          string(hub.StatusConnected),
+				"serverId":        srv.ID,
+				"mode":            string(effectiveMode),
+				"network":         networkSettingsView(net),
+				"appliedRevision": c.session.Revision.ID(),
+				"sessionId":       attempt,
+				"guardActive":     c.guardActive,
+				"localReady":      true,
+				"connectedAt":     now.UnixMilli(),
 			},
 		})
+		c.mu.Unlock()
 		c.runPoller(connectCtx)
 	}()
 	return nil
@@ -302,23 +449,43 @@ func (c *Controller) Start(ctx context.Context, serverID string, mode Mode) erro
 
 // Stop tears down the chain. Idempotent — safe to call when already idle.
 func (c *Controller) Stop(ctx context.Context) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := c.begin(ctx); err != nil {
+		return err
+	}
+	defer c.end()
+	return c.stop(ctx)
+}
+
+func (c *Controller) stop(ctx context.Context) error {
+	teardownCtx, teardownCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer teardownCancel()
 	c.mu.Lock()
+	if c.cancel == nil && !c.cleanupPending && c.session.Unavailable {
+		c.mu.Unlock()
+		if err := c.reconcile(teardownCtx, true); err != nil {
+			return err
+		}
+		c.mu.Lock()
+	}
 	cancel := c.cancel
+	done := c.workerDone
 	pending := c.cleanupPending
-	previousMode := c.cleanupMode
+	restoreProxy := c.proxyPending
 	c.cleanupPending = false
 	c.cancel = nil
+	c.connecting = false
+	c.disconnecting = cancel != nil || pending
 	mode := c.mode
 	c.current = nil
+	if cancel != nil {
+		cancel()
+	}
 	c.mu.Unlock()
 	if cancel == nil && !pending {
 		// Already idle. Don't emit transitions, don't touch session.
 		return nil
-	}
-	if cancel != nil {
-		cancel()
 	}
 	c.d.Hub.Publish(hub.Event{
 		Name:    hub.EventVPNStatus,
@@ -334,19 +501,22 @@ func (c *Controller) Stop(ctx context.Context) error {
 	// ctx.Err() and skips publishing/state changes, so our tearDown here
 	// is the single authoritative cleanup pass for whatever it did or
 	// didn't manage to roll back itself.
-	c.wg.Wait()
-	teardownCtx, teardownCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer teardownCancel()
-	err := c.tearDown(teardownCtx, mode)
-	if pending && previousMode == ModeSysProxy && mode != ModeSysProxy {
-		err = errors.Join(err, c.clearSysproxyBestEffort("chainctl teardown"))
+	var err error
+	if done != nil {
+		select {
+		case <-done:
+		case <-teardownCtx.Done():
+			err = teardownCtx.Err()
+		}
+	}
+	if err == nil {
+		err = c.finishCleanup(teardownCtx, mode, restoreProxy)
 	}
 	if err != nil {
 		c.mu.Lock()
+		c.disconnecting = false
 		c.cleanupPending = true
-		if !pending {
-			c.cleanupMode = mode
-		}
+		c.cleanupMode = mode
 		c.mu.Unlock()
 		c.d.Hub.Publish(hub.Event{
 			Name:    hub.EventVPNStatus,
@@ -355,28 +525,87 @@ func (c *Controller) Stop(ctx context.Context) error {
 		return err
 	}
 	c.mu.Lock()
+	c.disconnecting = false
 	c.cleanupPending = false
+	c.proxyPending = false
+	c.guardActive = false
+	c.session = SessionInfo{}
+	c.workerDone = nil
 	c.mu.Unlock()
 	c.d.Hub.Publish(hub.Event{
 		Name:    hub.EventVPNStatus,
 		Payload: map[string]any{"status": string(hub.StatusIdle)},
 	})
-	if err := clearSession(c.d.DataDir); err != nil {
-		slog.Warn("chainctl session clear failed", slog.String("scope", "chainctl"),
-			slog.String("err", logging.RedactError(err)))
-	}
 	return nil
+}
+
+func (c *Controller) finishCleanup(ctx context.Context, mode Mode, restoreProxy bool) error {
+	if c.teardown != nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-c.teardown:
+			c.teardown = nil
+			if err == nil {
+				return nil
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	c.teardown = done
+	go func() {
+		err := c.tearDown(ctx, mode)
+		if restoreProxy {
+			err = errors.Join(err, c.clearSysproxyBestEffort("chainctl teardown"))
+		}
+		if err == nil {
+			if clearErr := clearSession(c.d.DataDir); clearErr != nil {
+				slog.Warn("chainctl session clear failed", "scope", "chainctl", "err", logging.RedactError(clearErr))
+			}
+		}
+		done <- err
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		c.teardown = nil
+		return err
+	}
 }
 
 // Status returns the cached current state derived from the last poll.
 func (c *Controller) Status() (hub.ChainStatus, *server.Server, Mode) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.statusLocked()
+}
+
+func (c *Controller) SessionStatus() (hub.ChainStatus, *server.Server, Mode, SessionInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	status, srv, mode := c.statusLocked()
+	info := c.session
+	info.GuardActive = c.guardActive
+	info.CleanupPending = c.cleanupPending
+	return status, srv, mode, info
+}
+
+func (c *Controller) statusLocked() (hub.ChainStatus, *server.Server, Mode) {
+	if c.disconnecting {
+		return hub.StatusDisconnecting, nil, c.mode
+	}
 	if c.cleanupPending && c.cancel == nil {
 		return hub.StatusError, nil, c.mode
 	}
 	if c.cancel == nil {
 		return hub.StatusIdle, nil, ""
+	}
+	if c.connecting {
+		return hub.StatusConnecting, c.current, c.mode
 	}
 	return hub.StatusConnected, c.current, c.mode
 }
@@ -410,33 +639,39 @@ func (c *Controller) LastSession() (serverID, mode string) {
 // snapshot exactly what landed (avoids edit-during-connect race).
 //
 //nolint:gocyclo,gocognit // orchestration sequence requires linear control flow so the rollback chain stays obvious
-func (c *Controller) bringUp(ctx context.Context, srv *server.Server, mode Mode) (Mode, config.Network, error) {
-	net, err := c.d.Network()
-	if err != nil {
-		c.d.Hub.Publish(hub.Event{
-			Name:    hub.EventChainError,
-			Payload: map[string]any{"message": fmt.Sprintf("config.Load: %v", err)},
-		})
-		return mode, config.Network{}, fmt.Errorf("config.Load: %w", err)
+func (c *Controller) bringUp(ctx context.Context, srv *server.Server, mode Mode, attempt string) (Mode, config.Network, error) {
+	bringUpStart := time.Now()
+	var plan Plan
+	var err error
+	if c.d.BuildConfigs != nil {
+		plan, err = c.d.BuildConfigs(ctx, srv, mode)
+		if err != nil {
+			return mode, config.Network{}, fmt.Errorf("configgen: %w", err)
+		}
+	} else {
+		plan.Network, err = c.d.Network()
+		if err != nil {
+			return mode, config.Network{}, fmt.Errorf("config.Load: %w", err)
+		}
+		plan.KillSwitch, err = c.d.KillSwitch()
+		if err != nil {
+			plan.KillSwitch.Enabled = true
+		}
+	}
+	net := plan.Network
+	if err := net.DNS.Validate(); err != nil {
+		return mode, config.Network{}, err
 	}
 	tunName := defaultTunName // package-level constant; not user-configurable
 	tunCIDR := net.TUN.IPv4CIDR
 	socksAddr := fmt.Sprintf("127.0.0.1:%d", net.SysProxy.SOCKSPort)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", net.SysProxy.HTTPPort)
 	dnsServers := ResolveDNS(net.DNS)
+	opts := SessionOptions{ServerID: srv.ID, AttemptID: attempt, Revision: plan.Revision, PeerDomains: plan.PeerDomains, AllowLAN: net.AllowLAN, KillSwitch: mode == ModeTUN && plan.KillSwitch.Enabled}
 
-	bringUpStart := time.Now()
-
-	var singboxJSON, xrayJSON []byte
-	if c.d.BuildConfigs != nil {
-		tBuild := time.Now()
-		singboxJSON, xrayJSON, err = c.d.BuildConfigs(srv, mode, net)
-		slog.Info("chain timing", "step", "buildConfigs", "ms", time.Since(tBuild).Milliseconds(), "ok", err == nil, "scope", "chainctl")
-		if err != nil {
-			return mode, config.Network{}, fmt.Errorf("configgen: %w", err)
-		}
+	if err := ctx.Err(); err != nil {
+		return mode, config.Network{}, err
 	}
-
 	if mode == ModeTUN {
 		tTun := time.Now()
 		if err := c.d.Helper.RouteSnapshot(ctx); err != nil {
@@ -453,7 +688,12 @@ func (c *Controller) bringUp(ctx context.Context, srv *server.Server, mode Mode)
 	}
 
 	tStart := time.Now()
-	if err := c.d.Helper.StartChain(ctx, singboxJSON, xrayJSON, mode); err != nil {
+	if err := c.d.Helper.StartChain(ctx, plan.Singbox, plan.Xray, mode, opts); err != nil {
+		if errors.Is(err, errCleanupPending) {
+			c.mu.Lock()
+			c.cleanupPending, c.cleanupMode = true, mode
+			c.mu.Unlock()
+		}
 		if mode == ModeTUN {
 			if terr := c.d.Helper.TunDestroy(ctx); terr != nil {
 				slog.Warn("chainctl rollback: tun destroy failed", slog.String("scope", "chainctl"),
@@ -465,6 +705,9 @@ func (c *Controller) bringUp(ctx context.Context, srv *server.Server, mode Mode)
 			}
 		}
 		return mode, config.Network{}, fmt.Errorf("StartChain: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return mode, config.Network{}, err
 	}
 	slog.Info("chain timing", "step", "startChain", "ms", time.Since(tStart).Milliseconds(), "scope", "chainctl")
 
@@ -510,7 +753,8 @@ func (c *Controller) bringUp(ctx context.Context, srv *server.Server, mode Mode)
 			slog.Warn("sysproxy set: notify failed, proxy is set", slog.String("scope", "chainctl"),
 				slog.String("err", logging.RedactError(err)))
 		} else if err != nil {
-			if serr := c.d.Helper.StopChain(ctx); serr != nil {
+			serr := c.d.Helper.StopChain(ctx)
+			if serr != nil {
 				slog.Warn("chainctl rollback: stop chain failed", slog.String("scope", "chainctl"),
 					slog.String("err", logging.RedactError(serr)))
 			}
@@ -524,27 +768,39 @@ func (c *Controller) bringUp(ctx context.Context, srv *server.Server, mode Mode)
 			pending := c.cleanupPending
 			c.mu.Unlock()
 			if !pending {
-				_ = c.clearSysproxyBestEffort("chainctl rollback")
+				serr = errors.Join(serr, c.clearSysproxyBestEffort("chainctl rollback"))
 			}
-			return mode, config.Network{}, fmt.Errorf("sysproxy.Set: %w", err)
+			if serr != nil {
+				c.mu.Lock()
+				c.cleanupPending, c.cleanupMode = true, mode
+				c.mu.Unlock()
+			}
+			return mode, config.Network{}, errors.Join(fmt.Errorf("sysproxy.Set: %w", err), serr)
 		}
 	}
 	slog.Info("chain timing", "step", "routeAdd+dnsSet/sysproxy", "ms", time.Since(tPost).Milliseconds(), "scope", "chainctl")
 	c.mu.Lock()
 	c.mode = mode
+	c.guardActive = opts.KillSwitch
+	c.session.Revision = plan.Revision
 	c.mu.Unlock()
 	slog.Info("chain timing", "step", "bringUp TOTAL", "ms", time.Since(bringUpStart).Milliseconds(), "mode", string(mode), "scope", "chainctl")
 	return mode, net, nil
 }
 
-// clearSysproxyBestEffort clears the OS sysproxy and re-verifies with
-// IsSet() afterward, logging a Warn if it's still enabled. Clear() itself
-// can swallow a registry-write failure and report success anyway (see
-// sysproxy_windows.go's Clear), so every caller that needs a guarantee the
-// OS proxy doesn't outlive its chain — tearDown, the sysproxy-mode bringUp
-// rollback, and Reconcile's stale-session branch — routes through here
-// rather than calling Sysproxy.Clear() directly. step names the caller for
-// the log line (e.g. "chainctl teardown").
+func (c *Controller) publishProxyError(id string, err error) {
+	c.d.Hub.Publish(hub.Event{Name: hub.EventChainError, Payload: map[string]any{
+		"kind": "sysproxy_unconfirmed", "sessionId": id, "message": logging.RedactError(err),
+	}})
+}
+
+func (c *Controller) publishCleanupPending(id string, guard bool) {
+	c.d.Hub.Publish(hub.Event{
+		Name:    hub.EventVPNStatus,
+		Payload: map[string]any{"status": string(hub.StatusError), "sessionId": id, "guardActive": guard, "cleanupPending": true},
+	})
+}
+
 func (c *Controller) clearSysproxyBestEffort(step string) error {
 	var result error
 	if err := c.d.Sysproxy.Clear(); err != nil {
@@ -552,11 +808,15 @@ func (c *Controller) clearSysproxyBestEffort(step string) error {
 		slog.Warn(step+": sysproxy clear failed", slog.String("scope", "chainctl"),
 			slog.String("err", logging.RedactError(err)))
 	}
-	if on, err := c.d.Sysproxy.IsSet(); err != nil {
+	check := c.d.Sysproxy.IsSet
+	if owner, ok := c.d.Sysproxy.(interface{ RestorePending() (bool, error) }); ok {
+		check = owner.RestorePending
+	}
+	if on, err := check(); err != nil {
 		result = errors.Join(result, err)
 	} else if on {
-		slog.Warn(step+": sysproxy still enabled after clear", slog.String("scope", "chainctl"))
-		result = errors.Join(result, errors.New("sysproxy still enabled after clear"))
+		slog.Warn(step+": sysproxy restore still pending", slog.String("scope", "chainctl"))
+		result = errors.Join(result, errors.New("sysproxy restore still pending"))
 	}
 	return result
 }
@@ -586,6 +846,10 @@ func (c *Controller) tearDown(ctx context.Context, mode Mode) error {
 		result = errors.Join(result, fmt.Errorf("StopChain: %w", err))
 		slog.Warn("chainctl teardown: stop chain failed", slog.String("scope", "chainctl"),
 			slog.String("err", logging.RedactError(err)))
+	} else {
+		c.mu.Lock()
+		c.guardActive = false
+		c.mu.Unlock()
 	}
 	slog.Info("chain timing", "step", "stopChain", "ms", time.Since(tStop).Milliseconds(), "scope", "chainctl")
 	if mode == ModeTUN {
@@ -601,87 +865,154 @@ func (c *Controller) tearDown(ctx context.Context, mode Mode) error {
 	return result
 }
 
-// Reconcile is called at app boot. It rebinds Controller state to a
-// helper chain that survived the previous GUI/bridge session — the
-// helper runs as a long-lived Windows service while the GUI/bridge are
-// short-lived, so without this path a GUI restart visibly drops to idle
-// even though the chain is still routing traffic.
-//
-// Behavior:
-//   - Loads last-session.json. Missing/invalid → no-op.
-//   - Asks the helper for ChainActive via ServiceStatus. Errors fall back
-//     to "pre-fill picker only" (the conservative pre-fix behavior).
-//   - When ChainActive: claims ownership (sets c.cancel/current/mode +
-//     poll counters), emits a connected vpn:status event mirroring the
-//     bringUp success payload, and launches the runPoller goroutine so
-//     speed updates and crash detection work for the adopted session.
-//   - When ChainActive is false: pre-fills c.current/c.mode for picker
-//     UX, but does NOT claim ownership and emits no event — the user
-//     reconnects explicitly.
-func (c *Controller) Reconcile(ctx context.Context) {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
+func (c *Controller) ReconcileOnStartup(ctx context.Context) {
+	if err := c.Reconcile(ctx); err == nil || ctx.Err() != nil {
+		return
+	}
+	go func() {
+		for _, delay := range []time.Duration{time.Second, 3 * time.Second, 10 * time.Second, 30 * time.Second} {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			if err := c.Reconcile(ctx); err == nil {
+				return
+			}
+		}
+		slog.Warn("helper status still unavailable after startup", "scope", "chainctl")
+	}()
+}
+
+func (c *Controller) Reconcile(ctx context.Context) error {
+	if err := c.begin(ctx); err != nil {
+		return err
+	}
+	defer c.end()
+	return c.reconcile(ctx, false)
+}
+
+func (c *Controller) reconcile(ctx context.Context, forStop bool) error {
+	c.mu.Lock()
+	busy := c.cancel != nil || c.cleanupPending
+	c.mu.Unlock()
+	if busy {
+		return nil
+	}
 	slog.Info("chainctl reconcile start", slog.String("scope", "chainctl"))
 
 	rec, err := loadSession(c.d.DataDir)
-	if err != nil || rec.ServerID == "" {
-		slog.Info("chainctl reconcile: nothing to recover", slog.String("scope", "chainctl"))
-		return
+	if err != nil {
+		slog.Warn("chainctl reconcile: cannot read last session", "scope", "chainctl", "err", logging.RedactError(err))
+		rec = sessionRecord{}
 	}
+	ctx, cancelStatus := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelStatus()
 	state, statusErr := c.d.Helper.ServiceStatus(ctx)
-	if statusErr == nil && state.CleanupPending {
+	c.mu.Lock()
+	c.session.Unavailable = statusErr != nil
+	c.mu.Unlock()
+	if statusErr != nil {
+		return fmt.Errorf("reconcile helper status: %w", statusErr)
+	}
+	if state.Mode == ModeTUN || state.Mode == ModeSysProxy {
+		if rec.Mode != string(state.Mode) || rec.ServerID != state.ServerID {
+			rec.At = time.Now()
+		}
+		rec.ServerID, rec.Mode = state.ServerID, string(state.Mode)
+	}
+	if state.ConnectedAt > 0 {
+		rec.At = time.UnixMilli(state.ConnectedAt)
+	}
+	info := SessionInfo{ID: state.SessionID, ServerID: rec.ServerID, Revision: state.Revision, LastConfirmedAt: time.Now().UnixMilli(), ConnectedAt: state.ConnectedAt}
+	if info.ConnectedAt == 0 && !rec.At.IsZero() {
+		info.ConnectedAt = rec.At.UnixMilli()
+	}
+	var restoreProxy bool
+	if rec.Mode != string(ModeSysProxy) {
+		if owner, ok := c.d.Sysproxy.(interface{ RestorePending() (bool, error) }); ok {
+			hasJournal, checkErr := owner.RestorePending()
+			restoreProxy = hasJournal || checkErr != nil
+		}
+	}
+	if restoreProxy && !state.Running && !state.CleanupPending {
+		rec.Mode, restoreProxy = string(ModeSysProxy), false
+	}
+	pending := func() {
 		c.mu.Lock()
 		c.current = nil
 		c.mode = Mode(rec.Mode)
 		c.cleanupMode = Mode(rec.Mode)
 		c.cleanupPending = true
+		c.proxyPending = restoreProxy
+		c.guardActive = state.GuardActive
+		c.session = info
 		c.mu.Unlock()
-		c.d.Hub.Publish(hub.Event{
-			Name:    hub.EventVPNStatus,
-			Payload: map[string]any{"status": string(hub.StatusError)},
-		})
-		return
+		if !forStop {
+			c.publishCleanupPending(info.ID, state.GuardActive)
+		}
+	}
+	if forStop {
+		if state.Running || state.CleanupPending || restoreProxy || rec.Mode == string(ModeSysProxy) {
+			pending()
+		}
+		return nil
+	}
+	if state.CleanupPending || state.Running && restoreProxy && state.Mode != ModeTUN {
+		pending()
+		return nil
+	}
+	if state.Running && rec.Mode == string(ModeSysProxy) {
+		if owner, ok := c.d.Sysproxy.(interface{ CheckApplied() error }); ok {
+			if err := owner.CheckApplied(); err != nil {
+				c.publishProxyError(info.ID, err)
+				pending()
+				return nil
+			}
+		}
+	}
+	if restoreProxy || !state.Running && rec.Mode == string(ModeSysProxy) {
+		if err := c.clearSysproxyBestEffort("chainctl reconcile"); err != nil {
+			c.publishProxyError(info.ID, err)
+			pending()
+			return nil
+		}
+		restoreProxy = false
+	}
+	if rec.ServerID == "" {
+		if state.Running {
+			pending()
+		}
+		return nil
 	}
 
 	srv, err := c.d.ServerStore.Get(rec.ServerID)
 	if err != nil || srv == nil {
+		if !state.Running && err != nil {
+			return err
+		}
 		if err == nil {
 			err = fmt.Errorf("chainctl: server %q not found", rec.ServerID)
 		}
 		slog.Error("chainctl reconcile failed",
 			slog.String("scope", "chainctl"), slog.String("err", err.Error()))
+		if state.Running {
+			pending()
+			return nil
+		}
 		if cerr := clearSession(c.d.DataDir); cerr != nil {
 			slog.Warn("chainctl session clear failed", slog.String("scope", "chainctl"),
 				slog.String("err", logging.RedactError(cerr)))
 		}
-		return
-	}
-
-	if statusErr != nil {
-		slog.Error("chainctl reconcile failed",
-			slog.String("scope", "chainctl"), slog.String("err", statusErr.Error()))
-		c.mu.Lock()
-		c.current = srv
-		c.mode = Mode(rec.Mode)
-		c.mu.Unlock()
-		return
+		return nil
 	}
 	if !state.Running {
 		slog.Info("chainctl reconcile: nothing to recover", slog.String("scope", "chainctl"))
-		// The chain isn't running, but a prior ModeSysProxy session may
-		// have died along with the GUI itself — nothing else runs
-		// tearDown in that case, so the OS proxy can be left stuck
-		// pointing at a now-dead port until the user notices. Clean it
-		// up here so a boot-time Reconcile always leaves sysproxy
-		// consistent with the (non-)running chain it just observed.
-		if rec.Mode == string(ModeSysProxy) {
-			_ = c.clearSysproxyBestEffort("chainctl reconcile")
-		}
 		c.mu.Lock()
 		c.current = srv
 		c.mode = Mode(rec.Mode)
 		c.mu.Unlock()
-		return
+		return nil
 	}
 
 	pollCtx, cancel := context.WithCancel(context.Background())
@@ -690,6 +1021,11 @@ func (c *Controller) Reconcile(ctx context.Context) {
 	c.cancel = cancel
 	c.current = srv
 	c.mode = mode
+	done := make(chan struct{})
+	c.workerDone = done
+	c.cleanupPending = false
+	c.guardActive = state.GuardActive
+	c.session = info
 	c.prevAt = time.Now()
 	c.prevUp = state.UpBytes
 	c.prevDown = state.DownBytes
@@ -697,12 +1033,16 @@ func (c *Controller) Reconcile(ctx context.Context) {
 	c.mu.Unlock()
 
 	payload := map[string]any{
-		"status":      string(hub.StatusConnected),
-		"serverId":    srv.ID,
-		"mode":        string(mode),
-		"connectedAt": rec.At.UnixMilli(),
+		"status":          string(hub.StatusConnected),
+		"serverId":        srv.ID,
+		"mode":            string(mode),
+		"connectedAt":     info.ConnectedAt,
+		"sessionId":       state.SessionID,
+		"appliedRevision": state.Revision.ID(),
+		"guardActive":     state.GuardActive,
+		"localReady":      true,
 	}
-	if net, nerr := c.d.Network(); nerr == nil {
+	if net, nerr := c.d.Network(); nerr == nil && state.Revision.Network == config.Digest(net) {
 		payload["network"] = networkSettingsView(net)
 	}
 	c.d.Hub.Publish(hub.Event{
@@ -715,6 +1055,8 @@ func (c *Controller) Reconcile(ctx context.Context) {
 
 	go func() {
 		defer c.wg.Done()
+		defer close(done)
 		c.runPoller(pollCtx)
 	}()
+	return nil
 }

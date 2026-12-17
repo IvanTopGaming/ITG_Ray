@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -17,6 +19,36 @@ func TestStore_SaveLoadRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, s, got[0])
+}
+
+func TestProfileVersionAndLegacyExport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "servers.json")
+	legacy := New(vless.Config{Address: "vpn.example", Port: 443, UUID: "demo", Transport: vless.TransportQUIC, QUICKey: "legacy", AllowInsecure: true}, OriginManual, "")
+	raw, err := json.Marshal([]Server{legacy})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0600))
+	got, err := Load(path)
+	require.NoError(t, err)
+	require.Equal(t, []Server{legacy}, got)
+	require.NoError(t, Save(path, got))
+	raw, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"profile_version": 1`)
+	var oldReader []Server
+	require.NoError(t, json.Unmarshal(raw, &oldReader))
+	require.Equal(t, got, oldReader)
+	got, err = Load(path)
+	require.NoError(t, err)
+	require.Equal(t, legacy.Vless.URL(), got[0].Vless.URL())
+	_, err = got[0].Vless.Normalize()
+	require.ErrorIs(t, err, vless.ErrIncompatible)
+	future := []byte(`[{"id":"demo","profile_version":2,"future_setting":true}]`)
+	require.NoError(t, os.WriteFile(path, future, 0600))
+	_, err = Load(path)
+	require.ErrorContains(t, err, "unsupported profile version 2")
+	unchanged, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, future, unchanged)
 }
 
 func TestStore_LoadMissingReturnsEmpty(t *testing.T) {

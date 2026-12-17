@@ -6,17 +6,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/itg-team/itg-ray/internal/server"
+	"github.com/itg-team/itg-ray/internal/chainctl"
 )
 
-type helperSession struct {
-	sessionID string
-}
-
-func (s *helperSession) cleanup(_ context.Context) {}
-
-func startHelperSession(
-	_ context.Context, _ *server.Server, _, _ []byte, _ string,
-) (*helperSession, error) {
-	return nil, errors.New("--use-helper is Windows-only")
+func runHelper(context.Context, []byte, []byte, string, chainctl.SessionOptions) error {
+	return errors.New("--use-helper is Windows-only")
 }

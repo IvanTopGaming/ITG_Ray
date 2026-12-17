@@ -1,52 +1,21 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/rules"
 	"github.com/spf13/cobra"
 )
 
-func rulesPath() string { return filepath.Join(dataDir, "rules.json") }
-
-func loadRules() rules.Model {
-	b, err := os.ReadFile(rulesPath()) //nolint:gosec // path is controlled by --data-dir flag
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return rules.Model{
-				DefaultAction: rules.ActionProxy,
-				Groups: []rules.Group{
-					{ID: "safety", Name: "Safety", Locked: true, Enabled: true, Rules: []rules.Rule{
-						{ID: "private", Name: "Private IPs", Enabled: true, Action: rules.ActionDirect,
-							Conditions: rules.Conditions{IPCIDRs: []string{
-								"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
-								"fc00::/7", "fe80::/10", "224.0.0.0/4",
-							}}},
-					}},
-					{ID: "user", Name: "My Rules", Enabled: true},
-				},
-			}
-		}
-		return rules.Model{DefaultAction: rules.ActionProxy}
-	}
-	var m rules.Model
-	_ = json.Unmarshal(b, &m)
-	return m
+func loadRules() (rules.Model, error) {
+	return rules.NewStore(dataDir).Load()
 }
 
 func saveRules(m rules.Model) error {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return err
-	}
-	b, _ := json.MarshalIndent(m, "", "  ")
-	return os.WriteFile(rulesPath(), b, 0o600)
+	return rules.NewStore(dataDir).Save(m)
 }
 
 func newRuleCmd() *cobra.Command {
@@ -79,18 +48,26 @@ func newRuleCmd() *cobra.Command {
 				return err
 			}
 
-			m := loadRules()
-			for i := range m.Groups {
-				if m.Groups[i].ID == "user" {
-					m.Groups[i].Rules = append(m.Groups[i].Rules, nr)
-					break
-				}
-			}
-			if err := saveRules(m); err != nil {
+			release, err := datastore.Acquire(commandContext(cmd), dataDir)
+			if err != nil {
 				return err
 			}
-			fmt.Println("added:", nr.ID)
-			return nil
+			defer release()
+			m, err := loadRules()
+			if err != nil {
+				return err
+			}
+			for i := range m.Groups {
+				if m.Groups[i].ID == "user" && !m.Groups[i].Locked && !m.Groups[i].FromSource() {
+					m.Groups[i].Rules = append(m.Groups[i].Rules, nr)
+					if err := saveRules(m); err != nil {
+						return err
+					}
+					fmt.Println("added:", nr.ID)
+					return nil
+				}
+			}
+			return fmt.Errorf("editable group 'user' not found")
 		},
 	}
 	add.Flags().String("name", "", "rule name")
@@ -104,7 +81,10 @@ func newRuleCmd() *cobra.Command {
 		Use:   "list",
 		Short: "list all rules grouped by folder",
 		RunE: func(*cobra.Command, []string) error {
-			m := loadRules()
+			m, err := loadRules()
+			if err != nil {
+				return err
+			}
 			for i := range m.Groups {
 				g := &m.Groups[i]
 				fmt.Printf("[%s] %s (locked=%v enabled=%v)\n", g.ID, g.Name, g.Locked, g.Enabled)

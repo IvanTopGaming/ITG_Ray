@@ -1,6 +1,7 @@
 package routebind
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -8,6 +9,29 @@ import (
 	"github.com/itg-team/itg-ray/internal/rules"
 	"github.com/itg-team/itg-ray/internal/server"
 )
+
+func BenchmarkResolveNamedServers(b *testing.B) {
+	for _, n := range []int{10, 100, 1000, 10000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			servers := make([]server.Server, n)
+			rs := make([]rules.Rule, n)
+			for i := range n {
+				id := strconv.Itoa(i)
+				servers[i] = srv(id, "source", "server-"+id)
+				rs[i] = bound("", "source", servers[i].Name)
+				rs[i].ID = id
+			}
+			input := rules.Model{Groups: []rules.Group{{Rules: rs}}}
+			b.ReportAllocs()
+			for b.Loop() {
+				_, result := Resolve(input, servers)
+				if len(result) != n || result["0"].State != StateRebound {
+					b.Fatal("incomplete bindings")
+				}
+			}
+		})
+	}
+}
 
 func srv(id, source, name string) server.Server {
 	origin := server.OriginSubscription

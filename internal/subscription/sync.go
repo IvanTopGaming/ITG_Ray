@@ -137,7 +137,7 @@ func FetchParse(ctx context.Context, sub Subscription, timeout time.Duration) ([
 
 	meta.RoutingLink = routingLink(res.Raw, parsed)
 	meta.Status = "ok"
-	meta.Message = fmt.Sprintf("imported=%d invalid=%d skipped=%d", len(incoming), parsed.Invalid, sumSkipped(parsed.Skipped))
+	meta.Message = fmt.Sprintf("imported=%d invalid=%d skipped=%d", len(incoming), parsed.Invalid, sumSkipped(parsed.Skipped)) + parsed.diagnostics()
 	slog.Info("sub fetched", slog.String("scope", "sub"), slog.String("id", sub.ID),
 		slog.Int("servers", len(incoming)), slog.Int("skipped", sumSkipped(parsed.Skipped)))
 	return incoming, meta, nil
@@ -151,6 +151,18 @@ func sumSkipped(m map[string]int) int {
 	return n
 }
 
+func (r *ParseResult) diagnostics() string {
+	if len(r.Reasons) == 0 {
+		return ""
+	}
+	details := make([]string, 0, len(r.Reasons))
+	for reason, count := range r.Reasons {
+		details = append(details, fmt.Sprintf("%s (%d)", reason, count))
+	}
+	sort.Strings(details)
+	return "; " + strings.Join(details, "; ")
+}
+
 func noServersError(parsed ParseResult) error {
 	if parsed.Invalid == 0 && sumSkipped(parsed.Skipped) == 0 {
 		return ErrUnrecognizedFormat
@@ -160,7 +172,7 @@ func noServersError(parsed ParseResult) error {
 		protocols = append(protocols, safeProtocol(protocol))
 	}
 	sort.Strings(protocols)
-	return fmt.Errorf("no usable VLESS servers: invalid=%d skipped=%d protocols=%s", parsed.Invalid, sumSkipped(parsed.Skipped), strings.Join(protocols, ","))
+	return fmt.Errorf("no usable VLESS servers: invalid=%d skipped=%d protocols=%s%s", parsed.Invalid, sumSkipped(parsed.Skipped), strings.Join(protocols, ","), parsed.diagnostics())
 }
 
 func routingLink(h http.Header, parsed ParseResult) string {

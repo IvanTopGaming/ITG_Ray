@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/bindings"
+	"github.com/itg-team/itg-ray/internal/datastore"
+	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/logging"
+	"github.com/itg-team/itg-ray/internal/rules"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/subscription"
 	"github.com/spf13/cobra"
@@ -20,6 +25,24 @@ func subsStore() *subscription.FileStore {
 	return &subscription.FileStore{Path: subsPath()}
 }
 
+func cliRules(h *hub.Hub) *bindings.RulesService {
+	return bindings.NewRulesService(bindings.RulesDeps{Store: rules.NewStore(dataDir), Hub: h, ServersPath: serversPath()})
+}
+
+func cliSubs(h *hub.Hub) *bindings.SubsService {
+	return bindings.NewSubsService(bindings.SubsDeps{
+		SubStore: subsStore(), ServerStore: server.FileStore{Path: serversPath()}, StoreLock: bindings.NewDataLock(dataDir),
+		Hub: h, ApplyRouting: cliRules(h).ApplyProviderRouting, ResolveInput: subscription.NewInputResolver(dataDir, Version),
+	})
+}
+
+func commandContext(cmd *cobra.Command) context.Context {
+	if ctx := cmd.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 func newSubCmd() *cobra.Command {
 	sub := &cobra.Command{Use: "sub", Short: "manage subscriptions"}
 
@@ -29,12 +52,17 @@ func newSubCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ua, _ := cmd.Flags().GetString("ua")
+			release, err := datastore.Acquire(commandContext(cmd), dataDir)
+			if err != nil {
+				return err
+			}
+			defer release()
 			st := subsStore()
 			subs, err := st.Load()
 			if err != nil {
 				return err
 			}
-			id := fmt.Sprintf("s%d", time.Now().Unix())
+			id := "s" + rand.Text()
 			subs = append(subs, subscription.Stored{
 				ID: id, Name: subscription.NameFromURL(args[0]), URL: args[0], UserAgent: ua,
 			})
@@ -76,61 +104,34 @@ func newSubCmd() *cobra.Command {
 		Short: "remove a subscription by id",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			st := subsStore()
-			subs, err := st.Load()
-			if err != nil {
-				return err
-			}
-			out := subs[:0]
-			for _, s := range subs {
-				if s.ID != args[0] {
-					out = append(out, s)
-				}
-			}
-			return st.Save(out)
+			h := hub.New()
+			defer h.Close()
+			return cliSubs(h).Remove(args[0])
 		},
 	}
 
 	syncCmd := &cobra.Command{
 		Use:   "sync",
 		Short: "fetch and merge all subscriptions now",
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			h := hub.New()
+			defer h.Close()
+			svc := cliSubs(h)
 			st := subsStore()
 			subs, err := st.Load()
 			if err != nil {
 				return err
 			}
-			existing, err := server.Load(serversPath())
-			if err != nil {
-				if !os.IsNotExist(err) {
-					return err
-				}
-				existing = nil
-			}
-			ctx := context.Background()
-			resolveInput := subscription.NewInputResolver(dataDir, Version)
+			var failed []error
 			for _, s := range subs {
-				input, err := resolveInput(s)
-				var merged []server.Server
-				var meta subscription.SyncMeta
-				if err == nil {
-					merged, meta, err = subscription.Sync(ctx, input, existing, 30*time.Second)
-				} else {
-					meta.Message = logging.RedactError(err)
-				}
-				if err != nil {
-					// meta.Message is already logging.RedactError(err) (see
-					// subscription.Sync) — never fall back to the raw err.Error(),
-					// which can embed the full subscription URL/token.
-					fmt.Printf("%s\tERROR: %s\n", s.ID, meta.Message)
-					_ = st.UpdateMeta(s.ID, s.URL, time.Now(), "error", truncate(meta.Message, 120), nil)
+				if err := svc.SyncOneContext(commandContext(cmd), s.ID); err != nil {
+					fmt.Printf("%s\tERROR: %s\n", s.ID, logging.RedactError(err))
+					failed = append(failed, fmt.Errorf("subscription %s failed", s.ID))
 					continue
 				}
-				existing = merged
-				fmt.Printf("%s\t%s\t%s\n", s.ID, meta.Status, meta.Message)
-				_ = st.UpdateMeta(s.ID, s.URL, time.Now(), "ok", meta.Message, &meta.Headers)
+				fmt.Printf("%s\tok\n", s.ID)
 			}
-			return server.Save(serversPath(), existing)
+			return errors.Join(failed...)
 		},
 	}
 
@@ -154,18 +155,4 @@ func humanRelative(d time.Duration) string {
 	default:
 		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
-}
-
-// truncate clips s so the result is at most n bytes, appending "…" if cut.
-// "…" is 3 bytes in UTF-8, so we reserve len("…") bytes from the prefix
-// rather than 1. Mirrors internal/refresh.truncate.
-func truncate(s string, n int) string {
-	const ellipsis = "…"
-	if len(s) <= n {
-		return s
-	}
-	if n <= len(ellipsis) {
-		return s[:n]
-	}
-	return s[:n-len(ellipsis)] + ellipsis
 }

@@ -161,7 +161,7 @@ func TestReadChainCounters_DoesNotWedgeStopChain(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := stop(context.Background(), nil); err != nil {
+		if _, err := stop(context.Background(), json.RawMessage(`{"session_id":"wedge-test"}`)); err != nil {
 			t.Errorf("StopChain: %v", err)
 		}
 	}()

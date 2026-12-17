@@ -15,7 +15,7 @@ func platformInfo() DeviceInfo {
 		info.Version = fmt.Sprintf("%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber)
 	}
 	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, `HARDWARE\DESCRIPTION\System\BIOS`, registry.QUERY_VALUE); err == nil {
-		defer k.Close()
+		defer func() { _ = k.Close() }()
 		if model, _, err := k.GetStringValue("SystemProductName"); err == nil {
 			info.Model = model
 		}

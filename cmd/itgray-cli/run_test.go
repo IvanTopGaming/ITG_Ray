@@ -1,49 +1,61 @@
 package main
 
 import (
-	"net"
-	"strings"
+	"context"
+	"errors"
 	"testing"
+	"time"
+
+	"github.com/itg-team/itg-ray/internal/chainctl"
+	"github.com/stretchr/testify/require"
 )
 
-// TestResolveServerIPv4_IPLiteral verifies that an IPv4 literal input
-// is returned as-is, since net.LookupIP short-circuits IP literals.
-// This is the most reliable assertion (no system resolver dependency).
-func TestResolveServerIPv4_IPLiteral(t *testing.T) {
-	got, err := resolveServerIPv4("8.8.8.8")
-	if err != nil {
-		t.Fatalf("resolveServerIPv4(\"8.8.8.8\") error: %v", err)
-	}
-	if got != "8.8.8.8" {
-		t.Fatalf("got %q, want %q", got, "8.8.8.8")
-	}
+type watchedHelper struct {
+	chainctl.HelperClient
+	state   chainctl.ChainState
+	polled  chan struct{}
+	stopped bool
+	stopErr error
 }
 
-// TestResolveServerIPv4_Localhost asserts the helper resolves "localhost"
-// successfully and returns something that parses as IPv4. We don't pin a
-// specific octet value because /etc/hosts on some systems maps localhost
-// to ::1 first, but To4() filtering should still find an IPv4 entry.
-// If "localhost" has no IPv4 mapping at all (very unusual CI env), skip.
-func TestResolveServerIPv4_Localhost(t *testing.T) {
-	got, err := resolveServerIPv4("localhost")
-	if err != nil {
-		// Not all minimal CI environments resolve "localhost" to IPv4.
-		t.Skipf("system resolver unable to resolve localhost to IPv4: %v", err)
+func (w *watchedHelper) ServiceStatus(context.Context) (chainctl.ChainState, error) {
+	select {
+	case w.polled <- struct{}{}:
+	default:
 	}
-	if !strings.Contains(got, ".") {
-		t.Fatalf("expected IPv4-looking string, got %q", got)
+	return w.state, nil
+}
+func (w *watchedHelper) StopChain(ctx context.Context) error {
+	if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil {
+		return errors.New("missing independent cleanup budget")
 	}
-	if ip := net.ParseIP(got); ip == nil || ip.To4() == nil {
-		t.Fatalf("expected parseable IPv4, got %q", got)
-	}
+	w.stopped = true
+	return w.stopErr
 }
 
-// TestResolveServerIPv4_NoSuchHost verifies a clean error path when the
-// host does not resolve. We use a TLD reserved for documentation/invalid
-// names per RFC 6761 ("invalid").
-func TestResolveServerIPv4_NoSuchHost(t *testing.T) {
-	_, err := resolveServerIPv4("itgray-nonexistent-host.invalid")
-	if err == nil {
-		t.Fatal("expected error for nonexistent host, got nil")
+func TestWatchHelperExitAndGuard(t *testing.T) {
+	for _, tc := range []struct{ requested, confirmed bool }{{false, false}, {true, true}, {true, false}} {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		w := &watchedHelper{polled: make(chan struct{}, 1), state: chainctl.ChainState{CleanupPending: true, GuardActive: tc.confirmed}, stopErr: errors.New("cleanup failed")}
+		done := make(chan error, 1)
+		go func() { done <- watchHelper(ctx, w, time.Millisecond, tc.requested) }()
+		if tc.requested {
+			select {
+			case <-w.polled:
+			case <-ctx.Done():
+				t.Fatal("status not checked")
+			}
+			select {
+			case <-done:
+				t.Fatal("guard removed before explicit disconnect")
+			case <-time.After(20 * time.Millisecond):
+			}
+			cancel()
+		}
+		err := <-done
+		cancel()
+		require.ErrorContains(t, err, "stopped unexpectedly")
+		require.ErrorIs(t, err, w.stopErr)
+		require.True(t, w.stopped)
 	}
 }

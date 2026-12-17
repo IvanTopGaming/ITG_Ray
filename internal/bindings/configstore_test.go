@@ -251,3 +251,29 @@ func TestUpdateSection_NetworkPortCollisionAgainstExisting(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "must differ")
 }
+
+func TestSettingsPatchRejectsInvalidValuesAtomically(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	store := NewConfigStore(path, "test", "test")
+	view, err := store.UpdateSection("network", map[string]any{
+		"dns":       map[string]any{"mode": "custom", "servers": []any{"192.0.2.1"}},
+		"geoSource": map[string]any{"preset": "custom", "customURL": "https://demo.example"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.0.2.1"}, view.Network.DNS.Servers)
+	require.Equal(t, "https://demo.example", view.Network.GeoSource.CustomURL)
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	for _, patch := range []map[string]any{
+		{"defaultMode": "bad"}, {"allowLan": false, "unknown": true}, {"tunMtu": 1500.1}, {"socksPort": 0.0},
+		{"allowLan": "false"}, {"ipv6Mode": "none"}, {"tunCidr": "198.19.0.1/24"}, {"geoPreset": "bogus"},
+		{"dnsServers": []any{"192.0.2.1", "192.0.2.2"}}, {"dnsServers": []any{"https://demo.example"}},
+		{"dns": map[string]any{"mode": "auto"}, "dnsMode": "custom"}, {"dns": map[string]any{"bad": "x"}},
+	} {
+		_, err = store.UpdateSection("network", patch)
+		require.Error(t, err, "%v", patch)
+		after, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+	}
+}

@@ -14,7 +14,7 @@ type recordingClient struct {
 	label   string
 }
 
-func (r *recordingClient) StartChain(context.Context, []byte, []byte, Mode) error {
+func (r *recordingClient) StartChain(context.Context, []byte, []byte, Mode, SessionOptions) error {
 	r.started = true
 	return nil
 }
@@ -35,7 +35,7 @@ func TestModeRouting_TUNGoesToDaemon(t *testing.T) {
 	daemon := &recordingClient{label: "daemon"}
 	rc := newModeRoutingHelperClient(core, daemon)
 
-	if err := rc.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeTUN); err != nil {
+	if err := rc.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeTUN, SessionOptions{}); err != nil {
 		t.Fatalf("StartChain: %v", err)
 	}
 	if !daemon.started || core.started {
@@ -52,7 +52,7 @@ func TestModeRouting_SysProxyGoesToCore(t *testing.T) {
 	daemon := &recordingClient{label: "daemon"}
 	rc := newModeRoutingHelperClient(core, daemon)
 
-	if err := rc.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy); err != nil {
+	if err := rc.StartChain(context.Background(), []byte(`{}`), []byte(`{}`), ModeSysProxy, SessionOptions{}); err != nil {
 		t.Fatalf("StartChain: %v", err)
 	}
 	if !core.started || daemon.started {
@@ -102,16 +102,13 @@ func TestModeRouting_AdoptsDaemonOnBootWhenRunning(t *testing.T) {
 	}
 }
 
-// A daemon that isn't installed/reachable (dial error) must surface as an
-// idle ChainState with a nil error — a SysProxy-only machine must never see
-// a Reconcile error from the boot probe.
-func TestModeRouting_IdleWhenDaemonUnreachable(t *testing.T) {
+func TestModeRouting_UnknownWhenDaemonUnreachable(t *testing.T) {
 	daemon := &statusFake{statusErr: errors.New("dial helper daemon: connection refused")}
 	rc := newModeRoutingHelperClient(&statusFake{}, daemon)
 
 	st, err := rc.ServiceStatus(context.Background())
-	if err != nil {
-		t.Fatalf("unreachable daemon must be idle, not an error: %v", err)
+	if !errors.Is(err, daemon.statusErr) {
+		t.Fatalf("lost daemon status error: %v", err)
 	}
 	if st.Running {
 		t.Fatal("unreachable daemon must report idle (not running)")

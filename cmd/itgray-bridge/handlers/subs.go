@@ -18,8 +18,8 @@ type Subs interface {
 	Add(url, userAgent string) (hub.SubView, error)
 	Edit(id, url, userAgent string) (hub.SubView, error)
 	Remove(id string) error
-	SyncOne(id string) error
-	SyncAll() error
+	SyncOneContext(ctx context.Context, id string) error
+	SyncAllContext(ctx context.Context) error
 	CancelSync(id string)
 	CancelAll()
 }
@@ -104,7 +104,7 @@ func (s SubsHandlers) Remove(_ context.Context, params json.RawMessage) (any, er
 // the protocol declares hub.SubView as the result, so we re-fetch via
 // List() and locate the row by id. Nil-safe: returns zero SubView when
 // Svc is unset.
-func (s SubsHandlers) SyncOne(_ context.Context, params json.RawMessage) (any, error) {
+func (s SubsHandlers) SyncOne(ctx context.Context, params json.RawMessage) (any, error) {
 	if s.Svc == nil {
 		return hub.SubView{}, nil
 	}
@@ -112,7 +112,7 @@ func (s SubsHandlers) SyncOne(_ context.Context, params json.RawMessage) (any, e
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	if err := s.Svc.SyncOne(p.ID); err != nil {
+	if err := s.Svc.SyncOneContext(ctx, p.ID); err != nil {
 		return nil, err
 	}
 	views, err := s.Svc.List()
@@ -128,11 +128,11 @@ func (s SubsHandlers) SyncOne(_ context.Context, params json.RawMessage) (any, e
 }
 
 // SyncAll iterates over every subscription and refreshes each.
-func (s SubsHandlers) SyncAll(_ context.Context, _ json.RawMessage) (any, error) {
+func (s SubsHandlers) SyncAll(ctx context.Context, _ json.RawMessage) (any, error) {
 	if s.Svc == nil {
 		return struct{}{}, nil
 	}
-	return struct{}{}, s.Svc.SyncAll()
+	return struct{}{}, s.Svc.SyncAllContext(ctx)
 }
 
 func (s SubsHandlers) CancelSync(_ context.Context, params json.RawMessage) (any, error) {

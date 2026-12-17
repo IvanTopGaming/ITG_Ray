@@ -3,10 +3,15 @@ package stats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/rules"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	sbrule "github.com/sagernet/sing-box/route/rule"
 	"github.com/stretchr/testify/require"
 )
 
@@ -131,10 +136,85 @@ func TestCollector_BlockLinesCountedPerRule(t *testing.T) {
 	f.c.OnLogLine("sing-box", blockLine(f.now.Add(2*time.Second), "rads"))
 	f.c.OnLogLine("xray", blockLine(f.now.Add(2*time.Second), "rads"))
 	f.c.OnLogLine("sing-box", f.now.Add(time.Second).Format("-0700 2006-01-02 15:04:05")+" INFO outbound/block[block]: blocked connection to [::1]:443")
+	f.c.OnLogLine("sing-box", f.now.Add(time.Second).Format("-0700 2006-01-02 15:04:05")+" INFO outbound/block[block-rads]: blocked packet connection to demo.example:443")
 	ov := f.overview(t)
-	require.Equal(t, 2, ov.Blocked)
-	require.Equal(t, "rads", ov.Rules[0].RuleID)
-	require.Equal(t, "block", ov.Rules[0].Route)
+	require.Equal(t, 4, ov.Blocked)
+	byID := map[string]int{}
+	for _, r := range ov.Rules {
+		require.Equal(t, "block", r.Route)
+		byID[r.RuleID] = r.Conns
+	}
+	require.Equal(t, map[string]int{"rads": 3, "final": 1}, byID)
+}
+
+func TestRejectsFromSingBoxRules(t *testing.T) {
+	f := newCollectorFixture(t)
+	id := "ads / demo]"
+	model := rules.Model{DefaultAction: rules.ActionBlock, Groups: []rules.Group{{ID: "user", Enabled: true, Rules: []rules.Rule{
+		{ID: id, Enabled: true, Action: rules.ActionBlock, Conditions: rules.Conditions{Protocols: []string{"tcp", "udp"}}},
+	}}}}
+	raw, err := rules.CompileOpts(model, rules.CompileOptions{Mark: true})
+	require.NoError(t, err)
+	ctx := include.Context(t.Context())
+	var opt option.Options
+	require.NoError(t, opt.UnmarshalJSONContext(ctx, []byte(`{"route":`+string(raw)+`}`)))
+	route := opt.Route
+	require.Len(t, route.Rules, 2)
+	f.c.SessionStart(f.now)
+	for i, rule := range route.Rules {
+		r, err := sbrule.NewRule(ctx, nil, rule, true)
+		require.NoError(t, err)
+		description := r.String()
+		if description != "" {
+			description = " " + description
+		}
+		event := fmt.Sprintf("match[%d]%s => %s", i, description, r.Action())
+		f.c.OnReject("[312 12ms] router: " + event)
+		if i == 0 {
+			f.c.OnReject("[672 1.2s] router: pre-" + event)
+		}
+		f.c.OnReject("dns: " + event)
+	}
+	f.c.SessionEnd(f.now)
+	f.c.OnReject("router: match[4] => reject")
+	ov := f.overview(t)
+	require.Equal(t, 3, ov.Blocked)
+	byID := map[string]int{}
+	for _, r := range ov.Rules {
+		byID[r.RuleID] = r.Conns
+	}
+	require.Equal(t, map[string]int{id: 2, "final": 1}, byID)
+}
+
+func TestSessionEndDropsLiveAndBaseline(t *testing.T) {
+	f := newCollectorFixture(t)
+	f.c.SessionStart(f.now)
+	c := Conn{ID: "reused", Chains: []string{"direct"}, Down: 50, Rule: "final"}
+	f.tick(t, c)
+	require.Len(t, f.c.Live(), 1)
+	f.c.SessionEnd(f.now)
+	require.Empty(t, f.c.Live())
+	f.c.SessionStart(f.now)
+	c.Down = 80
+	f.tick(t, c)
+	require.EqualValues(t, 130, f.overview(t).Down)
+}
+
+func TestClearPreservesActiveBaselineAndDiscardsPending(t *testing.T) {
+	f := newCollectorFixture(t)
+	f.c.SessionStart(f.now)
+	c := Conn{ID: "open", Chains: []string{"direct"}, Down: 50, Rule: "final"}
+	f.tick(t, c)
+	require.NoError(t, f.c.Flush())
+	c.Down = 80
+	f.tick(t, c)
+	require.NoError(t, f.c.Clear())
+	start, ok := f.c.ActiveSince()
+	require.True(t, ok)
+	require.Equal(t, f.now, start)
+	c.Down = 100
+	f.tick(t, c)
+	require.EqualValues(t, 20, f.overview(t).Down)
 }
 
 func TestCollector_IgnoresBlockLinesOlderThanStart(t *testing.T) {

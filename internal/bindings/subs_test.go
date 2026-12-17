@@ -225,6 +225,24 @@ func TestSubsService_Remove(t *testing.T) {
 	require.Equal(t, "s2", all[0].ID)
 }
 
+func TestRemoveRejectsUnknownSubscriptionBeforeCascade(t *testing.T) {
+	dir := t.TempDir()
+	svc, store := newSubsServiceForTest(t, dir)
+	svc.d.ApplyRouting = func(_, _, _ string) error {
+		t.Fatal("invalid subscription reached provider rules")
+		return nil
+	}
+	require.NoError(t, store.Save([]subscription.Stored{{ID: "real", URL: "https://example.org"}}))
+	path := filepath.Join(dir, "servers.json")
+	require.NoError(t, server.Save(path, []server.Server{{ID: "manual", Origin: server.OriginManual}, {ID: "orphan", Origin: server.OriginSubscription, SourceID: "unknown"}}))
+	for _, id := range []string{"", " ", "unknown"} {
+		require.Error(t, svc.Remove(id))
+		saved, err := server.Load(path)
+		require.NoError(t, err)
+		require.Len(t, saved, 2)
+	}
+}
+
 // TestSubsService_Remove_CascadesServers verifies removing a subscription
 // also drops the servers it imported, so they don't linger as undeletable
 // orphans. Servers belonging to other subs (or manual) are untouched.

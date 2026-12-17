@@ -12,7 +12,7 @@
         "server_name": "www.cloudflare.com",
         "reality": {
           "enabled": true,
-          "public_key": "PUBKEY",
+          "public_key": "6_rb2oEmDjmMrOrPzozWY2DTl3_rgHG4kNRHAFYBSQ8",
           "short_id": "0011"
         },
         "utls": {

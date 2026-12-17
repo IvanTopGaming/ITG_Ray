@@ -11,6 +11,8 @@ import (
 	"github.com/xtls/xray-core/infra/conf"
 )
 
+const demoRealityKey = "6_rb2oEmDjmMrOrPzozWY2DTl3_rgHG4kNRHAFYBSQ8"
+
 func TestBuildXrayXHTTPHost(t *testing.T) {
 	in := &XrayInput{
 		Server: vless.Config{
@@ -30,13 +32,36 @@ func TestBuildXrayXHTTPHost(t *testing.T) {
 	}
 }
 
+func TestXrayTLSVerificationRoundTrip(t *testing.T) {
+	pin := strings.Repeat("12", 32)
+	res, err := subscription.ParseXray(`{"outbounds":[{"protocol":"vless","settings":{"address":"2001:db8::1","port":443,"id":"00000000-0000-0000-0000-000000000001"},"streamSettings":{"method":"tcp","security":"tls","tlsSettings":{"alpn":"h2,http/1.1","pinnedPeerCertSha256":"` + pin + `","verifyPeerCertByName":"demo.example"}}}]}`)
+	require.NoError(t, err)
+	require.Len(t, res.Configs, 1)
+	uri := res.Configs[0].URL()
+	require.Contains(t, uri, "@[2001:db8::1]:443")
+	srv, err := vless.ParseURL(uri)
+	require.NoError(t, err)
+	require.Equal(t, res.Configs[0], srv)
+	raw, err := BuildXray(&XrayInput{Server: srv, SocksPort: 1081})
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "allowInsecure")
+	var cfg conf.Config
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	tls := cfg.OutboundConfigs[0].StreamSetting.TLSSettings
+	require.Equal(t, pin, tls.PinnedPeerCertSha256)
+	require.Equal(t, "demo.example", tls.VerifyPeerCertByName)
+	require.Equal(t, []string{"h2", "http/1.1"}, []string(*tls.ALPN))
+	_, err = cfg.Build()
+	require.NoError(t, err)
+}
+
 func TestBuildXray_Reality_XHTTP(t *testing.T) {
 	srv := vless.Config{
 		Address: "example.com", Port: 443,
-		UUID: "u", Flow: "xtls-rprx-vision", Encryption: "none",
+		UUID: "u", Encryption: "none",
 		Security: vless.SecurityReality, SNI: "www.cloudflare.com",
 		Fingerprint:      "chrome",
-		RealityPublicKey: "pk", RealityShortID: "01", RealitySpiderX: "/",
+		RealityPublicKey: demoRealityKey, RealityShortID: "01", RealitySpiderX: "/",
 		Transport: vless.TransportXHTTP, Path: "/abc", XHTTPMode: "packet-up",
 	}
 	b, err := BuildXray(&XrayInput{Server: srv, SocksPort: 1081})
@@ -57,7 +82,7 @@ func TestBuildXray_Reality_XHTTP(t *testing.T) {
 	stream := out0["streamSettings"].(map[string]any)
 	require.Equal(t, "reality", stream["security"])
 	reality := stream["realitySettings"].(map[string]any)
-	require.Equal(t, "pk", reality["publicKey"])
+	require.Equal(t, demoRealityKey, reality["publicKey"])
 	require.Equal(t, "xhttp", stream["network"])
 	xh := stream["xhttpSettings"].(map[string]any)
 	require.Equal(t, "/abc", xh["path"])
@@ -92,10 +117,10 @@ func TestBuildXray_TLS_WebSocket(t *testing.T) {
 func TestBuildXray_ServerIPOverride(t *testing.T) {
 	srv := vless.Config{
 		Address: "REDACTED", Port: 443,
-		UUID: "u", Flow: "xtls-rprx-vision", Encryption: "none",
+		UUID: "u", Encryption: "none",
 		Security: vless.SecurityReality, SNI: "REDACTED",
 		Fingerprint:      "chrome",
-		RealityPublicKey: "pk", RealityShortID: "01", RealitySpiderX: "/",
+		RealityPublicKey: demoRealityKey, RealityShortID: "01", RealitySpiderX: "/",
 		Transport: vless.TransportXHTTP, Path: "/abc", XHTTPMode: "packet-up",
 	}
 	b, err := BuildXray(&XrayInput{
@@ -125,10 +150,10 @@ func TestBuildXray_ServerIPOverride(t *testing.T) {
 func TestBuildXray_ServerIPEmpty_FallsBackToAddress(t *testing.T) {
 	srv := vless.Config{
 		Address: "example.com", Port: 443,
-		UUID: "u", Flow: "xtls-rprx-vision", Encryption: "none",
+		UUID: "u", Encryption: "none",
 		Security: vless.SecurityReality, SNI: "www.cloudflare.com",
 		Fingerprint:      "chrome",
-		RealityPublicKey: "pk", RealityShortID: "01", RealitySpiderX: "/",
+		RealityPublicKey: demoRealityKey, RealityShortID: "01", RealitySpiderX: "/",
 		Transport: vless.TransportXHTTP, Path: "/abc", XHTTPMode: "packet-up",
 	}
 	b, err := BuildXray(&XrayInput{Server: srv, SocksPort: 1081})
@@ -145,7 +170,7 @@ func TestBuildXray_ServerIPEmpty_FallsBackToAddress(t *testing.T) {
 
 func TestBuildXray_IncludesStatsAPIBlocks(t *testing.T) {
 	cfg, err := BuildXray(&XrayInput{
-		Server:    vless.Config{Address: "x.example", Port: 443, UUID: "abc"},
+		Server:    vless.Config{Address: "x.example", Port: 443, UUID: "abc", Transport: vless.TransportTCP, Security: vless.SecurityTLS},
 		SocksPort: 10808,
 	})
 	if err != nil {

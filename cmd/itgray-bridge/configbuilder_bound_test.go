@@ -1,10 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -53,10 +53,12 @@ func (f boundFixture) build(t *testing.T, mode chainctl.Mode) (sb, xr map[string
 		IPv6Mode: "prefer-v4",
 	}
 	main := f.main
-	sbJSON, xrJSON, err := buildConfigs(f.dataDir, "", nil, nil, f.issues)(&main, mode, net)
+	builder := connectionBuilder(f.dataDir, filepath.Join(f.dataDir, "config.json"), nil, nil, f.issues)
+	builder.Override = func(n *config.Network) { *n = net }
+	plan, err := builder.Prepare(t.Context(), &main, mode)
 	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(sbJSON, &sb))
-	require.NoError(t, json.Unmarshal(xrJSON, &xr))
+	require.NoError(t, json.Unmarshal(plan.Singbox, &sb))
+	require.NoError(t, json.Unmarshal(plan.Xray, &xr))
 	return sb, xr
 }
 
@@ -75,13 +77,17 @@ func ruleOutbound(sb map[string]any, process string) string {
 	}
 	for _, r := range sb["route"].(map[string]any)["rules"].([]any) {
 		m := r.(map[string]any)
+		target, _ := m["outbound"].(string)
+		if m["action"] == "reject" {
+			target = "reject"
+		}
 		if matches(m) {
-			return m["outbound"].(string)
+			return target
 		}
 		if nested, ok := m["rules"].([]any); ok {
 			for _, n := range nested {
 				if matches(n.(map[string]any)) {
-					return m["outbound"].(string)
+					return target
 				}
 			}
 		}
@@ -133,35 +139,31 @@ func TestBuildConfigs_DisabledRuleCreatesNoOutbound(t *testing.T) {
 	require.Equal(t, 0, countPrefix(outboundTags(xr), "proxy-"))
 }
 
-func TestBuildConfigs_UnresolvableExtraFallsBack(t *testing.T) {
+func TestBuildConfigs_UnresolvableExtraBlocks(t *testing.T) {
 	orig := lookupServerIPv4
 	t.Cleanup(func() { lookupServerIPv4 = orig })
-	lookupServerIPv4 = func(host string) (string, error) {
+	lookupServerIPv4 = func(ctx context.Context, host string) (string, error) {
 		if host == "203.0.113.2" {
 			return "", errors.New("no such host")
 		}
-		return orig(host)
+		return orig(ctx, host)
 	}
 	f := newBoundFixture(t, []server.Server{boundSrv("m1", "203.0.113.1"), boundSrv("x2", "203.0.113.2")}, boundRule("r1", "x2", true))
 	sb, _ := f.build(t, chainctl.ModeTUN)
-	require.Equal(t, "proxy", ruleOutbound(sb, "app-r1"))
+	require.Equal(t, "reject", ruleOutbound(sb, "app-r1"))
 	b := f.issues.Get()["r1"]
 	require.Equal(t, routebind.StateUnusable, b.State)
 	require.Equal(t, "dns", b.Reason)
 }
 
-func TestBuildConfigs_ExcludesEveryServerIP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("route_exclude_address is not used on windows")
-	}
+func TestBuildConfigs_CapturesTrafficToEveryServerIP(t *testing.T) {
 	f := newBoundFixture(t, []server.Server{boundSrv("m1", "203.0.113.1"), boundSrv("x2", "203.0.113.2")}, boundRule("r1", "x2", true))
 	sb, _ := f.build(t, chainctl.ModeTUN)
-	var excl []any
 	for _, ib := range sb["inbounds"].([]any) {
 		if m := ib.(map[string]any); m["type"] == "tun" {
-			excl = m["route_exclude_address"].([]any)
+			require.NotContains(t, m, "route_exclude_address")
+			return
 		}
 	}
-	require.Contains(t, excl, "203.0.113.1/32")
-	require.Contains(t, excl, "203.0.113.2/32")
+	t.Fatal("no TUN inbound")
 }

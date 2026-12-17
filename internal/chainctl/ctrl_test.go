@@ -81,10 +81,31 @@ func setup(t *testing.T) (*Controller, *fakeHelper, *hub.Hub, *memStore) {
 		DataDir:     dir,
 		ServerStore: store,
 		Helper:      fh,
-		Sysproxy:    sysproxy.New(),
+		Sysproxy:    &fakeSysproxy{},
 		Hub:         h,
 	})
 	return c, fh, h, store
+}
+
+func TestLocalReadinessDoesNotImplyProxyTraffic(t *testing.T) {
+	c, fh, h, _ := setup(t)
+	events := h.Subscribe(16)
+	require.NoError(t, c.Start(t.Context(), "a", ModeTUN))
+	defer func() { require.NoError(t, c.Stop(context.Background())) }()
+	ready := waitForVpnStatus(t, events, string(hub.StatusConnected), time.Second)
+	require.Equal(t, true, ready.Payload["localReady"])
+	_, _, _, session := c.SessionStatus()
+	require.Zero(t, session.LastProxyDownlinkAt)
+	fh.mu.Lock()
+	fh.downBytes = 10
+	fh.mu.Unlock()
+	waitForEvent(t, events, hub.EventVPNSpeed, 2*time.Second)
+	_, _, _, observed := c.SessionStatus()
+	require.Positive(t, observed.LastProxyDownlinkAt)
+	require.Equal(t, observed.LastConfirmedAt, observed.LastProxyDownlinkAt)
+	waitForEvent(t, events, hub.EventVPNSpeed, 2*time.Second)
+	_, _, _, idle := c.SessionStatus()
+	require.Equal(t, observed.LastProxyDownlinkAt, idle.LastProxyDownlinkAt)
 }
 
 // minWait is the floor for every "wait until X happens" helper below. The
@@ -266,7 +287,7 @@ func TestController_Reconcile_AfterCrash(t *testing.T) {
 	ev := waitForVpnStatus(t, rcv, string(hub.StatusConnected), time.Second)
 	require.Equal(t, "a", ev.Payload["serverId"])
 	require.Equal(t, string(ModeTUN), ev.Payload["mode"])
-	require.Contains(t, ev.Payload, "network", "adopted connected event must carry network view")
+	require.NotContains(t, ev.Payload, "network", "legacy helper cannot confirm the applied network")
 	require.Equal(t, rec.At.UnixMilli(), ev.Payload["connectedAt"],
 		"adopted connected event must carry the original session start time, not now()")
 
@@ -639,24 +660,17 @@ func TestStart_ConnectedEvent_PayloadIncludesNetwork(t *testing.T) {
 	require.LessOrEqual(t, ts, after)
 }
 
-// TestStart_MTUOutOfRange_PassesRawToBuildConfigs pins the chainctl/
-// configbuilder split: chainctl forwards the raw Network to the
-// builder; clamping on the builder side lands in Task 5. Today the
-// chainctl-side ClampMTU helper is exercised directly in
-// network_test.go and is unused at the helper boundary because
-// HelperAdapter.TunCreate is a no-op in production.
-func TestStart_MTUOutOfRange_PassesRawToBuildConfigs(t *testing.T) {
+func TestStart_ReportsBuiltNetworkAndRevision(t *testing.T) {
 	dir := t.TempDir()
 	store := newMemStore(fixtureServer())
 	h := hub.New()
 	t.Cleanup(h.Close)
-	captured := config.Network{}
-	builder := func(_ *server.Server, _ Mode, net config.Network) ([]byte, []byte, error) {
-		captured = net
-		return []byte("{}"), []byte("{}"), nil
-	}
 	net := config.Defaults().Network
-	net.TUN.MTU = 100 // out of [576, 9000]; chainctl passes it through
+	net.TUN.MTU = 1400
+	rev := config.Revision{Network: config.Digest(net)}
+	builder := func(_ context.Context, _ *server.Server, _ Mode) (Plan, error) {
+		return Plan{Network: net, Revision: rev}, nil
+	}
 
 	c := New(&Deps{
 		DataDir:      dir,
@@ -665,13 +679,15 @@ func TestStart_MTUOutOfRange_PassesRawToBuildConfigs(t *testing.T) {
 		Sysproxy:     sysproxy.New(),
 		Hub:          h,
 		BuildConfigs: builder,
-		Network:      staticNetwork(net),
+		Network:      errNetwork(errors.New("unexpected second load")),
 	})
 	rcv := h.Subscribe(64)
 	defer h.Unsubscribe(rcv)
 	require.NoError(t, c.Start(context.Background(), "a", ModeTUN))
-	_ = waitForVpnStatus(t, rcv, string(hub.StatusConnected), 2*time.Second)
-	require.Equal(t, 100, captured.TUN.MTU)
+	ev := waitForVpnStatus(t, rcv, string(hub.StatusConnected), 2*time.Second)
+	require.Equal(t, 1400, ev.Payload["network"].(map[string]any)["tunMtu"])
+	require.Equal(t, rev.ID(), ev.Payload["appliedRevision"])
+	require.NoError(t, c.Stop(t.Context()))
 }
 
 // fakeSysproxy records Set/Clear/IsSet invocations so tests can assert

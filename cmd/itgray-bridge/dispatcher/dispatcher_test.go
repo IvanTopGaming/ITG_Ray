@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,73 @@ func TestDispatcherMalformedJSON(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"code":-32700`) {
 		t.Fatalf("expected parse-error, got: %s", out.String())
+	}
+}
+
+func TestOversizedRequestIsDrained(t *testing.T) {
+	var out bytes.Buffer
+	in := strings.NewReader(strings.Repeat("x", maxRequestBytes+1) + `{"jsonrpc":"2.0","id":9,"method":"ignored"}` + "\n" + `{"jsonrpc":"2.0","id":2,"method":"unknown"}`)
+	require.NoError(t, New().Serve(t.Context(), in, &out))
+	require.Contains(t, out.String(), "request exceeds")
+	require.Contains(t, out.String(), `"id":2`)
+	require.NotContains(t, out.String(), `"id":9`)
+	require.Equal(t, 2, strings.Count(out.String(), "\n"))
+}
+
+func TestOversizedRequestReturnsItsOwnID(t *testing.T) {
+	for _, id := range []string{`1024`, `"request-3"`} {
+		var out bytes.Buffer
+		body := `{"jsonrpc":"2.0","id":` + id + `,"method":"rules.replaceAll","params":{"id":1,"data":"` + strings.Repeat("a", maxRequestBytes) + `"}}`
+		require.NoError(t, New().Serve(t.Context(), strings.NewReader(body), &out))
+		var response Response
+		require.NoError(t, json.Unmarshal(out.Bytes(), &response))
+		require.Equal(t, id, string(response.ID))
+		require.Equal(t, CodeInvalidRequest, response.Error.Code)
+	}
+}
+
+func TestCancelStopsBlockedReadAndHandler(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := New()
+	r, w := io.Pipe()
+	defer w.Close()
+	started := make(chan struct{})
+	d.Register("wait", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	done := make(chan error, 1)
+	go func() { done <- d.Serve(ctx, r, io.Discard) }()
+	_, err := io.WriteString(w, `{"jsonrpc":"2.0","id":1,"method":"wait"}`+"\n")
+	require.NoError(t, err)
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not interrupt the read loop")
+	}
+}
+
+func TestCancelReturnsWhenStdinCannotBeInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, w := io.Pipe()
+	defer w.Close()
+	defer r.Close()
+	done := make(chan error, 1)
+	go func() { done <- New().Serve(ctx, struct{ io.Reader }{r}, io.Discard) }()
+	_, err := io.WriteString(w, `{"jsonrpc":"2.0"`)
+	require.NoError(t, err)
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Serve blocked on a partial command after cancellation")
 	}
 }
 

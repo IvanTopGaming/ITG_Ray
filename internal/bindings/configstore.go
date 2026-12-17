@@ -1,13 +1,18 @@
 package bindings
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/itg-team/itg-ray/internal/buildinfo"
 	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/hub"
 )
 
@@ -54,6 +59,11 @@ func (s *ConfigStore) viewLocked() (hub.SettingsView, error) {
 // UpdateSection merges patch into the named section, persists atomically,
 // and returns the post-merge SettingsView.
 func (s *ConfigStore) UpdateSection(section string, patch map[string]any) (hub.SettingsView, error) {
+	unlock, err := datastore.Acquire(context.Background(), filepath.Dir(s.path))
+	if err != nil {
+		return hub.SettingsView{}, err
+	}
+	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, err := config.Load(s.path)
@@ -106,6 +116,7 @@ func (s *ConfigStore) toView(c *config.Config) hub.SettingsView {
 			AlwaysOn: c.KillSwitch.AlwaysOn,
 		},
 		Subscriptions: hub.SubscriptionSettings{
+			IntervalExplicit:      c.Subscriptions.IntervalExplicit,
 			DefaultUpdateInterval: c.Subscriptions.DefaultUpdateInterval,
 			UserAgent:             firstNonEmpty(c.Subscriptions.UserAgent, "ITGRay/"+s.version),
 			HWIDEnabled:           c.Subscriptions.HWIDEnabled,
@@ -136,27 +147,124 @@ func (s *ConfigStore) toView(c *config.Config) hub.SettingsView {
 	}
 }
 
-// applyPatch mutates c in place per the named section's patch map. Each
-// branch type-asserts only the keys it knows; unknown keys are silently
-// ignored so a forward-compatible frontend can ship new fields without
-// breaking older binaries.
+var patchFields = map[string]map[string]string{
+	"general":       {"language": "string", "autostart": "bool", "startMinimized": "bool", "autoConnect": "bool"},
+	"network":       {"defaultMode": "string", "tunCidr": "string", "tunMtu": "mtu", "socksPort": "port", "httpPort": "port", "allowLan": "bool", "ipv6Mode": "string", "geoPreset": "string", "geoCustomURL": "string", "dnsMode": "string", "dnsServers": "servers"},
+	"killswitch":    {"enabled": "bool", "alwaysOn": "bool"},
+	"subscriptions": {"defaultUpdateInterval": "seconds", "userAgent": "string", "hwidEnabled": "bool", "sendDeviceOS": "bool", "sendOSVersion": "bool", "sendDeviceModel": "bool"},
+	"notifications": {"onConnected": "bool", "onDisconnected": "bool", "quotaLow": "bool", "onSubSynced": "bool", "sound": "bool"},
+	"debug":         {"logLevel": "string"},
+}
+
+func checkedPatch(section string, p map[string]any) (map[string]any, error) {
+	fields, ok := patchFields[section]
+	if !ok {
+		return nil, fmt.Errorf("settings.Update: unknown section %s", section)
+	}
+	if len(p) == 0 {
+		return nil, errors.New("empty settings patch")
+	}
+	out := make(map[string]any, len(p))
+	for key, value := range p {
+		if section == "network" && (key == "dns" || key == "geoSource") {
+			nested, ok := value.(map[string]any)
+			if !ok || len(nested) == 0 {
+				return nil, fmt.Errorf("invalid %s", key)
+			}
+			keys := map[string]string{"mode": "dnsMode", "servers": "dnsServers"}
+			if key == "geoSource" {
+				keys = map[string]string{"preset": "geoPreset", "customURL": "geoCustomURL"}
+			}
+			for name, v := range nested {
+				target, ok := keys[name]
+				if !ok {
+					return nil, fmt.Errorf("unknown setting %s.%s", key, name)
+				}
+				if _, exists := p[target]; exists {
+					return nil, fmt.Errorf("duplicate setting %s", target)
+				}
+				out[target] = v
+			}
+			continue
+		}
+		out[key] = value
+	}
+	for k, v := range out {
+		valid := false
+		switch fields[k] {
+		case "bool":
+			_, valid = v.(bool)
+		case "string":
+			_, valid = v.(string)
+		case "servers":
+			list, ok := v.([]any)
+			if !ok || len(list) > 1 {
+				return nil, errors.New("dnsServers expects at most one DNS-over-TLS IP")
+			}
+			valid = true
+			for _, entry := range list {
+				ip, ok := entry.(string)
+				if !ok || (config.DNS{Mode: "custom", Servers: []string{ip}}).Validate() != nil {
+					valid = false
+				}
+			}
+		case "port", "mtu", "seconds":
+			number, ok := v.(float64)
+			minimum, maximum := 1, 65535
+			if fields[k] == "mtu" {
+				minimum, maximum = 576, 9000
+			}
+			if fields[k] == "seconds" {
+				minimum, maximum = 0, 365*86400
+			}
+			valid = ok && number >= float64(minimum) && number <= float64(maximum) && float64(int(number)) == number
+		default:
+			return nil, fmt.Errorf("unknown %s setting %q", section, k)
+		}
+		if !valid {
+			return nil, fmt.Errorf("invalid value for %s.%s", section, k)
+		}
+	}
+	return out, nil
+}
+
 func applyPatch(c *config.Config, section string, patch map[string]any) error {
+	patch, err := checkedPatch(section, patch)
+	if err != nil {
+		return err
+	}
 	switch section {
 	case "general":
 		applyGeneral(&c.General, patch)
+		switch c.General.Language {
+		case "en", "ru", "auto":
+		default:
+			return errors.New("unknown language")
+		}
 	case "network":
 		applyNetwork(&c.Network, patch)
 		if err := validateNetwork(&c.Network); err != nil {
 			return err
 		}
 	case "killswitch":
+		if patch["alwaysOn"] == true {
+			return errors.New("always-on protection is unavailable; kill switch covers active TUN sessions")
+		}
 		applyKillSwitch(&c.KillSwitch, patch)
 	case "subscriptions":
 		applySubscriptions(&c.Subscriptions, patch)
+		if strings.ContainsAny(c.Subscriptions.UserAgent, "\r\n\x00") {
+			return errors.New("invalid user agent")
+		}
 	case "notifications":
 		applyNotifications(&c.Notifications, patch)
 	case "debug":
 		applyDebug(&c.Debug, patch)
+		switch c.Debug.LogLevel {
+		case "error", "warn", "info", "debug", "trace":
+		default:
+			return errors.New("unknown log level")
+		}
 	default:
 		return errors.New("settings.Update: unknown section " + section)
 	}
@@ -173,6 +281,31 @@ func applyPatch(c *config.Config, section string, patch map[string]any) error {
 // where Settings shows two distinct ports yet only one binds. Reject
 // at save time instead.
 func validateNetwork(n *config.Network) error {
+	if n.EffectiveMode() != "tun" && n.Mode != "sysproxy" {
+		return errors.New("unknown network mode")
+	}
+	switch n.IPv6Mode {
+	case "prefer-v4", "prefer-v6", "disabled":
+	default:
+		return errors.New("unknown IPv6 mode")
+	}
+	switch n.GeoSource.Preset {
+	case "runetfreedom", "sagernet":
+	case "custom":
+		u, err := url.Parse(n.GeoSource.CustomURL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return errors.New("invalid custom Geo URL")
+		}
+	default:
+		return errors.New("unknown Geo preset")
+	}
+	if err := n.DNS.Validate(); err != nil {
+		return err
+	}
+	p, err := netip.ParsePrefix(n.TUN.IPv4CIDR)
+	if err != nil || !p.Addr().Is4() || !p.Addr().IsGlobalUnicast() || !p.Contains(p.Addr().Next()) || p.Overlaps(netip.MustParsePrefix("198.19.0.0/16")) {
+		return errors.New("invalid TUN subnet or overlap with FakeIP")
+	}
 	if n.SysProxy.SOCKSPort == n.SysProxy.HTTPPort {
 		return fmt.Errorf("socksPort (%d) must differ from httpPort (%d)",
 			n.SysProxy.SOCKSPort, n.SysProxy.HTTPPort)
@@ -262,6 +395,7 @@ func applyKillSwitch(k *config.KillSwitch, p map[string]any) {
 func applySubscriptions(s *config.Subscriptions, p map[string]any) {
 	if v, ok := p["defaultUpdateInterval"].(float64); ok {
 		s.DefaultUpdateInterval = int(v)
+		s.IntervalExplicit = v > 0
 	}
 	if v, ok := p["userAgent"].(string); ok {
 		s.UserAgent = v

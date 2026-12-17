@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/latency"
 	"github.com/itg-team/itg-ray/internal/logging"
 	"github.com/itg-team/itg-ray/internal/server"
@@ -27,7 +28,6 @@ const (
 	firstSubJitterMax = 30 * time.Second // first-sub-tick stagger window
 	firstProbeDelay   = 5 * time.Second  // probe waits this long before first run
 	syncFetchTimeout  = 30 * time.Second
-	lastStatusMaxLen  = 120
 
 	// maxInAttemptRetryWait caps how long a single scheduled sync will honor a
 	// server Retry-After hint before giving up the in-attempt retry and letting
@@ -55,6 +55,8 @@ type ProbeFn func(ctx context.Context, addr string, timeout time.Duration) (time
 
 // Config wires a Driver. All fields are optional except Subs and ServersPath.
 type Config struct {
+	DataDir            string
+	ApplyRouting       func(id, name, link string) error
 	ResolveInput       subscription.InputResolver
 	Subs               subscription.Store
 	ServersPath        string
@@ -90,6 +92,7 @@ type Config struct {
 
 // Driver owns the background goroutines.
 type Driver struct {
+	commit               subscription.Committer
 	resolveInput         subscription.InputResolver
 	subs                 subscription.Store
 	serversPath          string
@@ -116,6 +119,7 @@ type Driver struct {
 // left at its zero value.
 func NewDriver(c Config) *Driver {
 	d := &Driver{
+		commit:               subscription.Committer{Dir: c.DataDir, Subs: c.Subs, Servers: server.FileStore{Path: c.ServersPath}, ApplyRouting: c.ApplyRouting},
 		resolveInput:         c.ResolveInput,
 		subs:                 c.Subs,
 		serversPath:          c.ServersPath,
@@ -260,5 +264,10 @@ func (d *Driver) jittered(base time.Duration, pct float64) time.Duration {
 func (d *Driver) loadSubscriptions() ([]subscription.Stored, error) {
 	d.serversMu.Lock()
 	defer d.serversMu.Unlock()
+	release, err := datastore.Acquire(context.Background(), d.commit.Dir)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return d.subs.Load()
 }

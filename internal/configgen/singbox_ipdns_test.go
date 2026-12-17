@@ -43,22 +43,26 @@ func tunFakeIP(m rules.Model) *SingboxInput {
 	}
 }
 
-func TestDNS_FakeIPResolvesForNonProxyIPRules(t *testing.T) {
-	rs := dnsRulesOf(t, tunFakeIP(ipRuleModel(rules.ActionDirect, "")))
-	require.Len(t, rs, 4, "%v", rs)
-	require.Equal(t, "evaluate", rs[0]["action"])
-	require.Equal(t, "remote", rs[0]["server"])
-	require.Equal(t, []any{"A", "AAAA"}, rs[0]["query_type"])
-
-	require.Equal(t, true, rs[1]["match_response"])
-	require.Equal(t, []any{"geoip-ru"}, rs[1]["rule_set"])
-	require.Equal(t, "local", rs[1]["server"])
-
-	require.Equal(t, true, rs[2]["match_response"])
-	require.Equal(t, []any{"185.224.11.73/32"}, rs[2]["ip_cidr"])
-	require.Equal(t, "local", rs[2]["server"])
-
-	require.Equal(t, "fakeip", rs[3]["server"])
+func TestDNS_ResolveForAddressRulesAtRoutingTime(t *testing.T) {
+	for _, action := range []rules.Action{rules.ActionDirect, rules.ActionBlock, rules.ActionProxy} {
+		m := ipRuleModel(action, "")
+		g := &m.Groups[len(m.Groups)-1]
+		g.SourceID, g.Locked = "provider", true
+		g.Rules[1].Conditions.Processes = []string{"browser"}
+		in := tunFakeIP(m)
+		raw, err := BuildSingbox(in)
+		require.NoError(t, err)
+		_, rs := routeOf(t, raw)
+		before := indexWhere(rs, func(r map[string]any) bool { return r["action"] == "resolve" && r["server"] == "remote" })
+		after := indexWhere(rs, func(r map[string]any) bool {
+			return r["mode"] == "and" && (r["outbound"] == string(action) || action == rules.ActionBlock && r["action"] == "reject")
+		})
+		require.GreaterOrEqual(t, before, 0)
+		require.Greater(t, after, before)
+		dns := dnsRulesOf(t, in)
+		require.Len(t, dns, 1)
+		require.Equal(t, "fakeip", dns[0]["server"])
+	}
 }
 
 func TestDNS_FakeIPUnchangedWithoutQualifyingIPRules(t *testing.T) {
@@ -80,8 +84,12 @@ func TestDNS_FakeIPResolvesForIPRuleBoundToOtherServer(t *testing.T) {
 		}
 		return ""
 	}
-	rs := dnsRulesOf(t, in)
-	require.Equal(t, "evaluate", rs[0]["action"])
+	raw, err := BuildSingbox(in)
+	require.NoError(t, err)
+	_, rs := routeOf(t, raw)
+	idx := indexWhere(rs, func(r map[string]any) bool { return r["action"] == "resolve" })
+	require.GreaterOrEqual(t, idx, 0)
+	require.Greater(t, indexWhere(rs, func(r map[string]any) bool { return r["outbound"] == "proxy-x" }), idx)
 }
 
 func TestDNS_DisabledIPRuleIgnored(t *testing.T) {
@@ -89,6 +97,8 @@ func TestDNS_DisabledIPRuleIgnored(t *testing.T) {
 	m.Groups[len(m.Groups)-1].Rules[1].Enabled = false
 	rs := dnsRulesOf(t, tunFakeIP(m))
 	require.Len(t, rs, 1)
+	_, address := ruleIndices(tunFakeIP(m))
+	require.Equal(t, -1, address)
 }
 
 func TestDNS_NonDirectIPRulesNeverQueryLocal(t *testing.T) {
@@ -104,33 +114,16 @@ func TestDNS_NonDirectIPRulesNeverQueryLocal(t *testing.T) {
 		for _, r := range rs {
 			require.NotEqual(t, "local", r["server"], "%s: %v", name, rs)
 		}
-		require.Equal(t, "evaluate", rs[0]["action"], name)
-		var responds int
-		for _, r := range rs {
-			if r["action"] == "respond" {
-				require.Equal(t, true, r["match_response"], name)
-				responds++
-			}
-		}
-		require.Equal(t, 2, responds, "%s: %v", name, rs)
+		require.Equal(t, "fakeip", rs[0]["server"], name)
 	}
 }
 
-func TestDNS_DirectBeforeRespondWhenBothPresent(t *testing.T) {
+func TestDNS_AmbiguousIPRulesNeverSelectDirectDNS(t *testing.T) {
 	m := ipRuleModel(rules.ActionDirect, "")
 	m.Groups = append(m.Groups, rules.Group{ID: "b", Name: "b", Enabled: true, Rules: []rules.Rule{
 		{ID: "blk", Enabled: true, Action: rules.ActionBlock, Conditions: rules.Conditions{IPCIDRs: []string{"203.0.113.0/24"}}},
 	}})
 	rs := dnsRulesOf(t, tunFakeIP(m))
-	localAt, respondAt := -1, -1
-	for i, r := range rs {
-		if r["server"] == "local" && localAt < 0 {
-			localAt = i
-		}
-		if r["action"] == "respond" && respondAt < 0 {
-			respondAt = i
-			require.Equal(t, []any{"203.0.113.0/24"}, r["ip_cidr"])
-		}
-	}
-	require.True(t, localAt > 0 && respondAt > localAt, "%v", rs)
+	require.Len(t, rs, 1)
+	require.Equal(t, "fakeip", rs[0]["server"])
 }

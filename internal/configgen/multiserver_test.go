@@ -168,16 +168,13 @@ func TestBuildSingbox_SysproxyExtraProxies(t *testing.T) {
 func clashGlobalIndexes(rs []map[string]any) (lan, v6block, proxy int) {
 	lan, v6block, proxy = -1, -1, -1
 	for i, r := range rs {
-		if r["clash_mode"] != "Global" {
-			continue
-		}
 		cidrs, _ := r["ip_cidr"].([]any)
 		switch {
-		case r["outbound"] == "proxy" && cidrs == nil:
+		case r["outbound"] == "proxy" && r["clash_mode"] == "Global":
 			proxy = i
-		case r["outbound"] == "block" && len(cidrs) == 1 && cidrs[0] == "::/0":
+		case r["action"] == "reject" && r["mode"] == "and":
 			v6block = i
-		case r["outbound"] == "direct":
+		case r["outbound"] == "direct" && lan == -1:
 			for _, c := range cidrs {
 				if c == "192.168.0.0/16" {
 					lan = i
@@ -190,7 +187,8 @@ func clashGlobalIndexes(rs []map[string]any) (lan, v6block, proxy int) {
 
 func TestBuildSingbox_GlobalModeKeepsLanBypassAndV6Block_DefaultModel(t *testing.T) {
 	raw, err := BuildSingbox(&SingboxInput{
-		Mode: ModeTun, TunName: "ITGRay-TUN", TunIPv4: "198.18.0.1/15", TunIPv6: "fdfe:dcba:9876::1/126",
+		AllowLAN: true,
+		Mode:     ModeTun, TunName: "ITGRay-TUN", TunIPv4: "198.18.0.1/15", TunIPv6: "fdfe:dcba:9876::1/126",
 		XraySOCKSHost: "127.0.0.1", XraySOCKSPort: 1081,
 		Rules:    rules.DefaultModel(),
 		ClashAPI: &ClashAPI{Port: ClashAPIPort, Secret: "x"},
@@ -204,7 +202,8 @@ func TestBuildSingbox_GlobalModeKeepsLanBypassAndV6Block_DefaultModel(t *testing
 
 func TestBuildSingbox_GlobalModeKeepsLanBypass_Sysproxy(t *testing.T) {
 	raw, err := BuildSingbox(&SingboxInput{
-		Mode: ModeSysProxy, SocksInboundPort: 1080, XraySOCKSHost: "127.0.0.1", XraySOCKSPort: 1081,
+		AllowLAN: true,
+		Mode:     ModeSysProxy, SocksInboundPort: 1080, XraySOCKSHost: "127.0.0.1", XraySOCKSPort: 1081,
 		Rules:    rules.DefaultModel(),
 		ClashAPI: &ClashAPI{Port: ClashAPIPort, Secret: "x"},
 	})
@@ -215,7 +214,7 @@ func TestBuildSingbox_GlobalModeKeepsLanBypass_Sysproxy(t *testing.T) {
 	require.Equal(t, -1, v6)
 }
 
-func TestBuildSingbox_RuleModeKeepsUnconditionalLanBypass_SafetyDisabled(t *testing.T) {
+func TestBuildSingbox_NoUnconditionalLanBypass_SafetyDisabled(t *testing.T) {
 	m := rules.DefaultModel()
 	for i := range m.Groups {
 		m.Groups[i].Enabled = false
@@ -233,5 +232,5 @@ func TestBuildSingbox_RuleModeKeepsUnconditionalLanBypass_SafetyDisabled(t *test
 		cidrs, _ := r["ip_cidr"].([]any)
 		return !conditional && r["outbound"] == "direct" && len(cidrs) > 1
 	})
-	require.True(t, found >= 0, "unconditional LAN bypass missing: %v", rs)
+	require.Equal(t, -1, found, "unexpected unconditional LAN bypass: %v", rs)
 }

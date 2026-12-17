@@ -65,7 +65,7 @@ func TestSyncOne_LoadFailure_LogsScopedError(t *testing.T) {
 	if !strings.Contains(out, "[refresh]") {
 		t.Fatalf("refresh load-failure log not scoped: %q", out)
 	}
-	if !strings.Contains(out, "refresh sync: load servers failed") {
+	if !strings.Contains(out, "refresh commit failed") || !strings.Contains(out, "load servers") {
 		t.Fatalf("expected renamed load-failure message, got: %q", out)
 	}
 }

@@ -6,12 +6,6 @@ package dns
 
 import "errors"
 
-// Settings is the per-interface DNS state.
-type Settings struct {
-	InterfaceAlias string
-	Addresses      []string
-}
-
 var errPlatform = errors.New("dns: Windows-only")
 
 // Snapshot is a stub on non-Windows.
@@ -24,7 +18,7 @@ func Set(_ Settings) error { return errPlatform }
 func Restore(_ Settings) error { return errPlatform }
 
 // AddNrptRule is a stub on non-Windows.
-func AddNrptRule(_, _ string, _ []string) error { return errPlatform }
+func AddNrptRule(_ string) error { return errPlatform }
 
 // RemoveNrptRule is a stub on non-Windows.
 func RemoveNrptRule(_ string) error { return errPlatform }

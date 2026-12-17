@@ -1,0 +1,103 @@
+package connectplan
+
+import (
+	"context"
+	"errors"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/itg-team/itg-ray/internal/chainctl"
+	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/server"
+	"github.com/itg-team/itg-ray/internal/vless"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPlanUsesCustomDoTForBothPaths(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.Network.DNS = config.DNS{Mode: "custom", Servers: []string{"2001:db8::53"}}
+	b := Builder{ConfigPath: filepath.Join(dir, "config.json"), DataDir: dir, TunName: "demo", XrayPort: DefaultXrayPort, Clash: true,
+		Lookup: func(context.Context, string) (string, error) { return "192.0.2.1", nil },
+	}
+	require.NoError(t, config.Save(b.ConfigPath, cfg))
+	s := server.New(vless.Config{Address: "vpn.example", UUID: "00000000-0000-0000-0000-000000000001", Port: 443, Security: vless.SecurityTLS, Transport: vless.TransportTCP}, server.OriginManual, "")
+	require.NoError(t, server.Save(filepath.Join(dir, "servers.json"), []server.Server{s}))
+	for _, mode := range []chainctl.Mode{chainctl.ModeSysProxy, chainctl.ModeTUN} {
+		plan, err := b.Prepare(t.Context(), &s, mode)
+		require.NoError(t, err)
+		var opt option.Options
+		require.NoError(t, opt.UnmarshalJSONContext(include.Context(t.Context()), plan.Singbox))
+		seen := map[string]string{}
+		for _, resolver := range opt.DNS.Servers {
+			if resolver.Type == "fakeip" {
+				continue
+			}
+			require.Equal(t, "tls", resolver.Type)
+			dot := resolver.Options.(*option.RemoteTLSDNSServerOptions)
+			require.Equal(t, "2001:db8::53", dot.Server)
+			require.EqualValues(t, 853, dot.ServerPort)
+			seen[resolver.Tag] = dot.Detour
+		}
+		require.Equal(t, map[string]string{"local": "direct", opt.DNS.Final: "proxy"}, seen)
+		if mode == chainctl.ModeTUN {
+			require.Equal(t, "vpn.example", plan.PeerDomains["proxy"])
+			require.Contains(t, string(plan.Xray), "192.0.2.1")
+		} else {
+			require.Empty(t, plan.PeerDomains)
+			require.NotContains(t, string(plan.Xray), "192.0.2.1")
+		}
+	}
+}
+
+// TestResolveServerIPv4_IPLiteral verifies that an IPv4 literal input
+// is returned as-is, since net.LookupIP short-circuits IP literals.
+// This is the most reliable assertion (no system resolver dependency).
+func TestResolveServerIPv4_IPLiteral(t *testing.T) {
+	got, err := ResolvePeer(t.Context(), "8.8.8.8")
+	if err != nil {
+		t.Fatalf("resolveServerIPv4(\"8.8.8.8\") error: %v", err)
+	}
+	if got != "8.8.8.8" {
+		t.Fatalf("got %q, want %q", got, "8.8.8.8")
+	}
+}
+
+// TestResolveServerIPv4_Localhost asserts the helper resolves "localhost"
+// successfully and returns something that parses as IPv4. We don't pin a
+// specific octet value because /etc/hosts on some systems maps localhost
+// to ::1 first, but To4() filtering should still find an IPv4 entry.
+// If "localhost" has no IPv4 mapping at all (very unusual CI env), skip.
+func TestResolveServerIPv4_Localhost(t *testing.T) {
+	got, err := ResolvePeer(t.Context(), "localhost")
+	if err != nil {
+		// Not all minimal CI environments resolve "localhost" to IPv4.
+		t.Skipf("system resolver unable to resolve localhost to IPv4: %v", err)
+	}
+	if !strings.Contains(got, ".") {
+		t.Fatalf("expected IPv4-looking string, got %q", got)
+	}
+	if ip := net.ParseIP(got); ip == nil || ip.To4() == nil {
+		t.Fatalf("expected parseable IPv4, got %q", got)
+	}
+}
+
+func TestResolveServerIPv4_Canceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := ResolvePeer(ctx, "example.invalid")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestResolveIPv6Literal(t *testing.T) {
+	got, err := ResolvePeer(t.Context(), "2001:db8::1")
+	if err != nil || got != "2001:db8::1" {
+		t.Fatal(got, err)
+	}
+}

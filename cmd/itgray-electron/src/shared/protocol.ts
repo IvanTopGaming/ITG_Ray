@@ -279,6 +279,7 @@ export interface ServerView {
   security: string;
   latencyMs: number;
   origin: string;
+  originType?: string;
   favorite: boolean;
   tags?: string[];
   uri: string;
@@ -313,6 +314,22 @@ export interface ServersToggleFavoriteParams {
   id: string;
 }
 
+export interface SessionView {
+  id: string;
+  serverId: string;
+  connectedAt: number;
+  lastConfirmedAt: number;
+  localReady: boolean;
+  lastProxyDownlinkAt: number;
+  statusUnavailable: boolean;
+  cleanupPending: boolean;
+  guardActive: boolean;
+  appliedRevision: string;
+  savedRevision: string;
+  reconnectRequired: boolean;
+  pendingChanges?: string[];
+}
+
 export interface SettingsUpdateParams {
   section: string;
   patch: Record<string, unknown>;
@@ -330,6 +347,7 @@ export interface SettingsView {
 }
 
 export interface Snapshot {
+  session?: SessionView | null;
   status: string;
   currentServer?: ServerView | null;
   mode: string;

@@ -2,10 +2,9 @@ package geo
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 )
 
@@ -18,78 +17,58 @@ func runetfreedomZipEntry(tag string) string {
 	return "rule-set-geosite/" + tag + ".srs"
 }
 
-func (m *Manager) fetchRunetfreedom(ctx context.Context, tags []string, force bool) (map[string]string, error) {
-	out := make(map[string]string, len(tags))
-	var missing []string
-	for _, tag := range tags {
-		if !force {
-			if p, ok := m.cached(PresetRunetfreedom, tag); ok {
-				out[tag] = p
-				continue
-			}
-		}
-		missing = append(missing, tag)
-	}
-	if len(missing) == 0 {
-		m.report(int64(len(tags)), int64(len(tags)))
-		return out, nil
-	}
-
+func (m *Manager) fetchRunetfreedom(ctx context.Context, b *downloadBatch, tags []string) error {
 	url := runetfreedomZipURL
 	if m.zipURLOverride != "" {
 		url = m.zipURLOverride
 	}
-	data, err := m.downloadProgress(ctx, url)
+	resp, err := m.get(ctx, url, maxArchiveBytes)
 	if err != nil {
-		return nil, fmt.Errorf("geo: download runetfreedom zip: %w", err)
+		return fmt.Errorf("geo zip: %w", err)
 	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	defer func() { _ = resp.Body.Close() }()
+	file, err := b.stage.Create("download.zip")
 	if err != nil {
-		return nil, fmt.Errorf("geo: open runetfreedom zip: %w", err)
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	size, err := copyLimited(ctx, file, resp.Body, maxArchiveBytes, func(n int64) { m.report(n, resp.ContentLength) })
+	if err != nil {
+		return err
+	}
+	zr, err := zip.NewReader(file, size)
+	if err != nil {
+		return fmt.Errorf("geo zip: %w", err)
+	}
+	if len(zr.File) > 65536 {
+		return errors.New("too many entries in geo archive")
 	}
 	index := make(map[string]*zip.File, len(zr.File))
 	for _, f := range zr.File {
 		index[f.Name] = f
 	}
-	var skipped []string
-	for _, tag := range missing {
+	for _, tag := range tags {
 		var f *zip.File
-		for _, n := range sourceNames(tag) {
-			if hit, ok := index[runetfreedomZipEntry(n)]; ok {
-				f = hit
+		for _, name := range sourceNames(tag) {
+			if f = index[runetfreedomZipEntry(name)]; f != nil {
 				break
 			}
 		}
 		if f == nil {
-			skipped = append(skipped, tag)
-			slog.Warn("geo: tag not in runetfreedom source", slog.String("scope", "geo"), slog.String("tag", tag))
-			continue
+			return fmt.Errorf("geo zip: missing %s", tag)
+		}
+		if b.remaining < 0 || f.UncompressedSize64 > maxFileBytes || f.UncompressedSize64 > uint64(b.remaining) {
+			return fmt.Errorf("geo zip: %s exceeds size limit", tag)
 		}
 		rc, err := f.Open()
 		if err != nil {
-			skipped = append(skipped, tag)
-			slog.Warn("geo: open tag in zip failed", slog.String("scope", "geo"), slog.String("tag", tag), slog.String("err", err.Error()))
-			continue
+			return err
 		}
-		var b bytes.Buffer
-		if _, err := b.ReadFrom(rc); err != nil {
-			_ = rc.Close()
-			skipped = append(skipped, tag)
-			slog.Warn("geo: read tag from zip failed", slog.String("scope", "geo"), slog.String("tag", tag), slog.String("err", err.Error()))
-			continue
-		}
+		err = b.add(ctx, tag, rc)
 		_ = rc.Close()
-		p, err := m.writeCache(PresetRunetfreedom, tag, b.Bytes())
 		if err != nil {
-			skipped = append(skipped, tag)
-			slog.Warn("geo: tag cache write failed", slog.String("scope", "geo"), slog.String("tag", tag), slog.String("err", err.Error()))
-			continue
+			return fmt.Errorf("geo zip: %s: %w", tag, err)
 		}
-		out[tag] = p
-		slog.Debug("geo: tag downloaded", slog.String("scope", "geo"), slog.String("tag", tag))
 	}
-	if len(out) == 0 && len(tags) > 0 {
-		return nil, fmt.Errorf("geo: no tags available from runetfreedom (skipped %v)", skipped)
-	}
-	return out, nil
+	return nil
 }

@@ -16,37 +16,46 @@ import (
 func (c *Controller) runPoller(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			state, err := c.d.Helper.ServiceStatus(ctx)
+			pollCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			state, err := c.d.Helper.ServiceStatus(pollCtx)
+			cancel()
 			if ctx.Err() != nil {
 				return
 			}
 			if err != nil {
+				c.mu.Lock()
+				if ctx.Err() != nil || c.cancel == nil {
+					c.mu.Unlock()
+					return
+				}
+				c.session.Unavailable = true
+				c.mu.Unlock()
 				slog.Warn("chainctl poll error",
 					slog.String("scope", "chainctl"), slog.String("err", err.Error()))
-				continue
+				failures++
+				if failures < 3 {
+					continue
+				}
+				state = ChainState{LastError: "helper status unavailable", CleanupPending: true}
+			} else {
+				failures = 0
 			}
 			if !state.Running {
-				c.d.Hub.Publish(hub.Event{
-					Name: hub.EventChainError,
-					Payload: map[string]any{
-						"kind":    "chain_crashed",
-						"message": state.LastError,
-					},
-				})
-
-				ks, kerr := c.d.KillSwitch()
-				if kerr != nil {
-					// Fail closed (stay blocked) but never silently — a load
-					// error flipping the user's security posture must be visible.
-					slog.Error("chainctl: kill-switch load failed, failing closed",
-						slog.String("scope", "chainctl.poll"), slog.Any("err", kerr))
+				blocking := state.GuardActive || state.CleanupPending
+				if !blocking {
+					ks, kerr := c.d.KillSwitch()
+					if kerr != nil {
+						slog.Error("chainctl: kill-switch load failed, failing closed",
+							slog.String("scope", "chainctl.poll"), slog.Any("err", kerr))
+					}
+					blocking = kerr != nil || ks.Enabled
 				}
-				blocking := kerr != nil || ks.Enabled // fail closed on loader error
 
 				c.mu.Lock()
 				if ctx.Err() != nil || c.cancel == nil {
@@ -54,11 +63,22 @@ func (c *Controller) runPoller(ctx context.Context) {
 					return
 				}
 				mode := c.mode
+				blocking = blocking || c.guardActive
+				if err == nil {
+					c.guardActive = state.GuardActive
+					c.session.Unavailable = false
+					c.session.LastConfirmedAt = time.Now().UnixMilli()
+				}
+				c.d.Hub.Publish(hub.Event{Name: hub.EventChainError, Payload: map[string]any{"kind": "chain_crashed", "message": state.LastError}})
 				if blocking {
 					c.cancel()
 					c.cancel = nil
 					c.cleanupPending = true
 					c.cleanupMode = mode
+					c.d.Hub.Publish(hub.Event{Name: hub.EventVPNStatus, Payload: map[string]any{"status": string(hub.StatusError), "guardActive": c.guardActive, "statusUnavailable": c.session.Unavailable, "cleanupPending": true, "sessionId": c.session.ID, "lastConfirmedAt": c.session.LastConfirmedAt}})
+				} else {
+					c.disconnecting = true
+					c.d.Hub.Publish(hub.Event{Name: hub.EventVPNStatus, Payload: map[string]any{"status": string(hub.StatusDisconnecting)}})
 				}
 				c.current = nil
 				// Note: unlike Stop(), we deliberately do NOT clearSession here —
@@ -67,32 +87,53 @@ func (c *Controller) runPoller(ctx context.Context) {
 				c.mu.Unlock()
 
 				if !blocking {
-					err := c.tearDown(ctx, mode)
+					cleanup, cancel := context.WithTimeout(ctx, 10*time.Second)
+					err := c.tearDown(cleanup, mode)
+					cancel()
 					c.mu.Lock()
+					if ctx.Err() != nil || c.cancel == nil {
+						c.mu.Unlock()
+						return
+					}
 					status := hub.StatusIdle
+					c.disconnecting = false
 					if err != nil {
 						c.cleanupPending = true
 						c.cleanupMode = mode
 						status = hub.StatusError
+					} else {
+						c.session = SessionInfo{}
 					}
 					if c.cancel != nil {
 						c.cancel()
 						c.cancel = nil
 					}
-					c.mu.Unlock()
 					c.d.Hub.Publish(hub.Event{
 						Name:    hub.EventVPNStatus,
 						Payload: map[string]any{"status": string(status)},
 					})
-				} else {
-					c.d.Hub.Publish(hub.Event{
-						Name:    hub.EventVPNStatus,
-						Payload: map[string]any{"status": string(hub.StatusError)},
-					})
+					c.mu.Unlock()
 				}
 				return
 			}
 			c.mu.Lock()
+			if ctx.Err() != nil || c.cancel == nil {
+				c.mu.Unlock()
+				return
+			}
+			c.session.Unavailable = false
+			if state.SessionID != "" {
+				if c.guardActive && !state.GuardActive {
+					c.d.Hub.Publish(hub.Event{Name: hub.EventChainError, Payload: map[string]any{
+						"kind": "guard_unconfirmed", "sessionId": c.session.ID, "message": "Network protection could not be verified",
+					}})
+				}
+				c.guardActive = state.GuardActive
+			}
+			c.session.LastConfirmedAt = time.Now().UnixMilli()
+			if state.DownBytes > c.prevDown {
+				c.session.LastProxyDownlinkAt = c.session.LastConfirmedAt
+			}
 			elapsed := now.Sub(c.prevAt).Seconds()
 			var up, down uint64
 			if elapsed > 0 && c.prevAt.Year() > 1 {
@@ -106,11 +147,11 @@ func (c *Controller) runPoller(ctx context.Context) {
 			c.prevAt = now
 			c.prevUp = state.UpBytes
 			c.prevDown = state.DownBytes
-			c.mu.Unlock()
 			c.d.Hub.Publish(hub.Event{
 				Name:    hub.EventVPNSpeed,
 				Payload: map[string]any{"upBps": up, "downBps": down},
 			})
+			c.mu.Unlock()
 		}
 	}
 }

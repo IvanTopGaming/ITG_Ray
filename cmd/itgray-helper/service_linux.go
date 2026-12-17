@@ -27,6 +27,9 @@ func runService() error {
 		return fmt.Errorf("ITGRAY_ALLOW_UID must be set to the owning uid: %w", err)
 	}
 	d := buildDispatcher()
+	if err := server.RecoverLinuxPolicy(); err != nil {
+		return fmt.Errorf("recover TUN policy: %w", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -35,16 +38,20 @@ func runService() error {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sig
-		_ = server.StopActiveChain()
 		cancel()
 	}()
 
-	return server.Listen(ctx, socketPath, d, uint32(uid))
+	err = server.Listen(ctx, socketPath, d, uint32(uid))
+	cancel()
+	if stopErr := server.StopActiveChain(); stopErr != nil {
+		return fmt.Errorf("stop chain: %w", stopErr)
+	}
+	return err
 }
 
 func buildDispatcher() *server.Dispatcher {
 	d := server.NewDispatcher()
-	d.Register(protocol.OpServiceStatus, server.NewServiceStatusHandler(Version, time.Now(), server.IsChainActive))
+	d.Register(protocol.OpServiceStatus, server.NewServiceStatusHandler(Version, time.Now()))
 	d.Register(protocol.OpStartChain, server.NewStartChainHandler())
 	d.Register(protocol.OpStopChain, server.NewStopChainHandler())
 	d.Register(protocol.OpReadLogs, server.NewReadLogsHandler())

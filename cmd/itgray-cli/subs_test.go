@@ -95,7 +95,7 @@ func TestSubSync_RedactsTokenFromStdoutAndStore(t *testing.T) {
 	require.NoError(t, err)
 
 	stdout := captureStdout(t, func() {
-		require.NoError(t, syncCmd.RunE(syncCmd, nil))
+		require.ErrorContains(t, syncCmd.RunE(syncCmd, nil), "s1")
 	})
 
 	require.NotContains(t, stdout, token, "token leaked into sub sync stdout")
@@ -150,7 +150,7 @@ func TestSubSync_SettingsFailurePreservesEarlierImports(t *testing.T) {
 	require.NoError(t, subsStore().Save([]subscription.Stored{{ID: "s1", URL: ts.URL}, {ID: "s2", URL: ts.URL}}))
 	cmd, _, err := newSubCmd().Find([]string{"sync"})
 	require.NoError(t, err)
-	captureStdout(t, func() { require.NoError(t, cmd.RunE(cmd, nil)) })
+	captureStdout(t, func() { require.ErrorContains(t, cmd.RunE(cmd, nil), "s2") })
 	stored, err := server.Load(serversPath())
 	require.NoError(t, err)
 	require.Len(t, stored, 1)

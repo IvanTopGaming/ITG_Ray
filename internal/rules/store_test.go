@@ -22,27 +22,23 @@ func TestStore_LoadMissingFile_ReturnsDefault(t *testing.T) {
 	require.False(t, m.Groups[1].Locked)
 }
 
-func TestStore_LoadCorruptFile_ReturnsDefault(t *testing.T) {
+func TestStore_LoadCorruptFile_Fails(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "rules.json"), []byte("not json"), 0o600))
 	s := NewStore(dir)
 	m, err := s.Load()
-	require.NoError(t, err)
-	require.Equal(t, ActionProxy, m.DefaultAction, "corrupt file degrades to default rather than failing Load")
+	require.ErrorContains(t, err, "rules.json")
+	require.Empty(t, m)
 }
 
-func TestStore_LoadEmptyDefaultAction_SelfHealsToProxy(t *testing.T) {
+func TestStore_LoadEmptyDefaultAction_Fails(t *testing.T) {
 	dir := t.TempDir()
-	// A model with an empty default_action (the camelCase-key write bug) —
-	// valid JSON, parseable, but BuildSingbox would reject it. Load must
-	// normalize it to proxy so chain bring-up can't be bricked.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "rules.json"),
 		[]byte(`{"groups":[],"default_action":""}`), 0o600))
 	s := NewStore(dir)
 	m, err := s.Load()
-	require.NoError(t, err)
-	require.Equal(t, ActionProxy, m.DefaultAction)
-	require.NoError(t, m.Validate(), "self-healed model must pass validation")
+	require.ErrorContains(t, err, "default_action")
+	require.Empty(t, m)
 }
 
 func TestStore_SaveRoundTrips(t *testing.T) {
@@ -73,6 +69,19 @@ func TestStore_SaveIsAtomic_NoPartialFileVisible(t *testing.T) {
 		require.NoError(t, err)
 		var probe Model
 		require.NoError(t, json.Unmarshal(raw, &probe), "every visible state must be a complete JSON document")
+	}
+}
+
+func TestStoreRejectsUnusableGeoTagsBeforeSaving(t *testing.T) {
+	s := NewStore(t.TempDir())
+	require.NoError(t, s.Save(DefaultModel()))
+	for _, bad := range []string{"geoip:../../file", "geosite:bad name", "geosite:" + strings.Repeat("x", 191), "geoip:ru:extra", "geoip-ru:extra"} {
+		m := DefaultModel()
+		m.Groups[1].Rules = []Rule{{ID: "r", Action: ActionProxy, Enabled: true, Conditions: Conditions{Geo: []string{bad}}}}
+		require.ErrorContains(t, s.Save(m), "geo")
+		current, err := s.Load()
+		require.NoError(t, err)
+		require.Equal(t, DefaultModel(), current)
 	}
 }
 

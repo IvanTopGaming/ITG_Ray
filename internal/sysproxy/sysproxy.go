@@ -26,7 +26,6 @@ type Manager interface {
 	// to route HTTP/HTTPS through s.HTTP (Windows convention: HTTPS reuses the
 	// HTTP entry) and SOCKS through s.Socks. Empty fields omit their segment.
 	Set(s Settings) error
-	// Clear restores ProxyEnable=0 and removes ProxyServer/Override.
 	Clear() error
 	// IsSet returns true if ProxyEnable=1.
 	IsSet() (bool, error)

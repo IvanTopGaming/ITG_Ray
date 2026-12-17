@@ -45,7 +45,7 @@ if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
 const outPath = resolve(outDir, `itgray-bridge${ext}`);
 
 const ldflags = `-X github.com/itg-team/itg-ray/cmd/itgray-bridge/handlers.Version=${version}`;
-const args = ["build", "-ldflags", ldflags, "-o", outPath, "../../cmd/itgray-bridge"];
+const args = ["build", "-tags", "with_clash_api", "-ldflags", ldflags, "-o", outPath, "../../cmd/itgray-bridge"];
 
 console.log(`[build-bridge] GOOS=${targetOS} GOARCH=${targetArch} version=${version}`);
 const result = spawnSync("go", args, {

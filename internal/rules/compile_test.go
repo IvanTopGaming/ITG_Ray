@@ -51,7 +51,8 @@ func TestCompile_ProduceExpectedSingboxRules(t *testing.T) {
 	require.Equal(t, []any{"27015:27030"}, r0["port_range"])
 
 	r1 := doc.Rules[1]
-	require.Equal(t, "block", r1["outbound"])
+	require.Equal(t, "reject", r1["action"])
+	require.NotContains(t, r1, "outbound")
 	require.Equal(t, []any{"geosite-category-ads-all"}, r1["rule_set"])
 }
 
@@ -227,9 +228,10 @@ func TestCompileOpts_MarkWrapsRule(t *testing.T) {
 	require.False(t, hasOut)
 	require.Equal(t, map[string]any{"inbound": []any{"itg-rule-r1"}}, inner[1])
 
-	require.Equal(t, "block-r2", doc.Rules[1]["outbound"])
+	require.Equal(t, "reject", doc.Rules[1]["action"])
+	require.NotContains(t, doc.Rules[1], "outbound")
 	require.Equal(t, "itg-rule-r1", MarkerInbound("r1"))
-	require.Equal(t, "block-r2", BlockOutbound("r2"))
+	require.Equal(t, map[string]any{"inbound": []any{"itg-rule-r2"}}, doc.Rules[1]["rules"].([]any)[1])
 }
 
 func TestCompileOpts_UnmarkedMatchesCompileWith(t *testing.T) {

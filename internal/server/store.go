@@ -3,11 +3,19 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 
 	"github.com/itg-team/itg-ray/internal/config"
 )
+
+const profileVersion = 1
+
+type storedServer struct {
+	Version int `json:"profile_version"`
+	*Server
+}
 
 // Load reads a servers.json file. Returns an empty slice (not nil-or-error)
 // when the file does not yet exist.
@@ -19,12 +27,34 @@ func Load(path string) ([]Server, error) {
 		}
 		return nil, err
 	}
-	var out []Server
-	if err := json.Unmarshal(b, &out); err != nil {
+	var records []storedServer
+	if err := json.Unmarshal(b, &records); err != nil {
 		return nil, err
+	}
+	out := make([]Server, len(records))
+	for i, r := range records {
+		if r.Version < 0 || r.Version > profileVersion {
+			return nil, fmt.Errorf("server %d: unsupported profile version %d", i+1, r.Version)
+		}
+		if r.Server == nil {
+			return nil, fmt.Errorf("server %d: empty profile", i+1)
+		}
+		out[i] = *r.Server
 	}
 	return out, nil
 }
+
+type FileStore struct {
+	Path string
+}
+
+func (s *Server) SameEndpoint(other *Server) bool {
+	return s.ID == other.ID && s.Vless.Address == other.Vless.Address && s.Vless.Port == other.Vless.Port
+}
+
+func (s FileStore) Load() ([]Server, error) { return Load(s.Path) }
+
+func (s FileStore) Save(list []Server) error { return Save(s.Path, list) }
 
 // Save writes servers atomically (tmp + rename) with 0600 permissions.
 //
@@ -33,7 +63,11 @@ func Load(path string) ([]Server, error) {
 // saves race on the same file and whichever renames second fails with
 // ENOENT. WriteAtomic gives each writer its own temp file.
 func Save(path string, servers []Server) error {
-	b, err := json.MarshalIndent(servers, "", "  ")
+	records := make([]storedServer, len(servers))
+	for i := range servers {
+		records[i] = storedServer{Version: profileVersion, Server: &servers[i]}
+	}
+	b, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -60,7 +94,9 @@ func Merge(existing, incoming []Server, sourceID string) []Server {
 		seen[s.ID] = true
 		if old, ok := existingByID[s.ID]; ok {
 			s.Tags = old.Tags
-			s.LatencyMS = old.LatencyMS
+			if old.SameEndpoint(&s) {
+				s.LatencyMS = old.LatencyMS
+			}
 			s.Favorite = old.Favorite
 			s.Disabled = old.Disabled
 		}

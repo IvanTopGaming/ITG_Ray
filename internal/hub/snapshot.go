@@ -27,18 +27,19 @@ type SpeedSample struct {
 
 // ServerView is the read-only DTO for one server.
 type ServerView struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Country   string   `json:"country"`   // ISO-2 code or "" if unknown
-	Address   string   `json:"address"`   // host:port
-	Transport string   `json:"transport"` // "tcp" | "ws" | "grpc" | ...
-	Security  string   `json:"security"`  // "tls" | "reality" | "none"
-	LatencyMs int      `json:"latencyMs"` // 0 = unknown / never probed
-	Origin    string   `json:"origin"`    // subscription name or "manual"
-	Favorite  bool     `json:"favorite"`
-	Tags      []string `json:"tags,omitempty"`
-	URI       string   `json:"uri"` // canonical vless:// URI form, derived via vless.Config.URL()
-	SourceID  string   `json:"sourceId,omitempty"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Country    string   `json:"country"`   // ISO-2 code or "" if unknown
+	Address    string   `json:"address"`   // host:port
+	Transport  string   `json:"transport"` // "tcp" | "ws" | "grpc" | ...
+	Security   string   `json:"security"`  // "tls" | "reality" | "none"
+	LatencyMs  int      `json:"latencyMs"` // 0 = unknown / never probed
+	Origin     string   `json:"origin"`    // subscription name or "manual"
+	OriginType string   `json:"originType,omitempty"`
+	Favorite   bool     `json:"favorite"`
+	Tags       []string `json:"tags,omitempty"`
+	URI        string   `json:"uri"` // canonical vless:// URI form, derived via vless.Config.URL()
+	SourceID   string   `json:"sourceId,omitempty"`
 }
 
 // SubView is the read-only DTO for one subscription.
@@ -112,6 +113,7 @@ type KillSwitchSettings struct {
 
 // SubscriptionSettings holds per-app subscription defaults.
 type SubscriptionSettings struct {
+	IntervalExplicit      bool   `json:"-"`
 	DefaultUpdateInterval int    `json:"defaultUpdateInterval"` // seconds
 	UserAgent             string `json:"userAgent"`
 
@@ -159,6 +161,7 @@ type SecuritySettings struct {
 // Snapshot is the single DTO returned by App.GetSnapshot — the frontend's
 // initial state. After mounting, deltas arrive via hub events.
 type Snapshot struct {
+	Session       *SessionView `json:"session,omitempty"`
 	Status        ChainStatus  `json:"status"`
 	CurrentServer *ServerView  `json:"currentServer,omitempty"`
 	Mode          string       `json:"mode"`
@@ -169,6 +172,22 @@ type Snapshot struct {
 	Settings      SettingsView `json:"settings"`
 	Onboarded     bool         `json:"onboarded"`
 	Version       string       `json:"version"`
+}
+
+type SessionView struct {
+	ID                  string   `json:"id"`
+	ServerID            string   `json:"serverId"`
+	ConnectedAt         int64    `json:"connectedAt"`
+	LastConfirmedAt     int64    `json:"lastConfirmedAt"`
+	LocalReady          bool     `json:"localReady"`
+	LastProxyDownlinkAt int64    `json:"lastProxyDownlinkAt"`
+	StatusUnavailable   bool     `json:"statusUnavailable"`
+	CleanupPending      bool     `json:"cleanupPending"`
+	GuardActive         bool     `json:"guardActive"`
+	AppliedRevision     string   `json:"appliedRevision"`
+	SavedRevision       string   `json:"savedRevision"`
+	ReconnectRequired   bool     `json:"reconnectRequired"`
+	PendingChanges      []string `json:"pendingChanges,omitempty"`
 }
 
 // RulesView is the wire shape rules.list returns. Mirrors

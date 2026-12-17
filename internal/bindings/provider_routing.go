@@ -29,6 +29,7 @@ func buildProviderGroup(subID, subName, link string) (rules.Group, error) {
 	for _, pg := range p.Groups {
 		for _, r := range pg.Rules {
 			r.ID = providerRuleID(subID, len(g.Rules))
+			r.Enabled = pg.Enabled && r.Enabled
 			r.ServerID = ""
 			r.ServerSourceID = ""
 			if r.Action == rules.ActionProxy && r.ServerName != "" {
@@ -47,6 +48,9 @@ func sameGroup(a, b *rules.Group) bool {
 }
 
 func (s *RulesService) ApplyProviderRouting(subID, subName, link string) error {
+	if strings.TrimSpace(subID) == "" {
+		return fmt.Errorf("provider routing: empty subscription id")
+	}
 	var next *rules.Group
 	if link != "" {
 		g, err := buildProviderGroup(subID, subName, link)

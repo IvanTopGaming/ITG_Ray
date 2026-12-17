@@ -48,7 +48,7 @@ func TestGeoTags_NoGeo(t *testing.T) {
 
 func TestBuildSingbox_GeoDeclaresLocalRuleSets(t *testing.T) {
 	in := &SingboxInput{
-		Mode:  ModeSysProxy,
+		Mode: ModeSysProxy, XraySOCKSPort: 1081, SocksInboundPort: 1080,
 		Rules: geoTestModel(),
 		GeoRuleSets: map[string]string{
 			"geosite-category-ru": "/cache/geo/sagernet/geosite-category-ru.srs",
@@ -86,7 +86,7 @@ func TestBuildSingbox_GeoDeclaresLocalRuleSets(t *testing.T) {
 func inputWithRuleSetButNoPath(t *testing.T) *SingboxInput {
 	t.Helper()
 	return &SingboxInput{
-		Mode:        ModeSysProxy,
+		Mode: ModeSysProxy, XraySOCKSPort: 1081, SocksInboundPort: 1080,
 		Rules:       geoTestModel(),
 		GeoRuleSets: map[string]string{"geosite-category-ru": "/c/geosite-category-ru.srs"},
 	}
@@ -101,7 +101,7 @@ func TestBuildSingbox_MissingPathErrors(t *testing.T) {
 }
 
 func TestBuildSingbox_NoGeoNoRuleSet(t *testing.T) {
-	in := &SingboxInput{Mode: ModeSysProxy, Rules: rules.Model{DefaultAction: rules.ActionProxy}}
+	in := &SingboxInput{Mode: ModeSysProxy, XraySOCKSPort: 1081, SocksInboundPort: 1080, Rules: rules.Model{DefaultAction: rules.ActionProxy}}
 	raw, err := BuildSingbox(in)
 	if err != nil {
 		t.Fatalf("BuildSingbox: %v", err)

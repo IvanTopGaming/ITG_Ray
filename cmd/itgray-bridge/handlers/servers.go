@@ -15,7 +15,7 @@ type Servers interface {
 	Edit(id, uri, name string) (hub.ServerView, bool, error)
 	Remove(id string) error
 	ToggleFavorite(id string) error
-	TestLatency(id string) error
+	TestLatencyContext(ctx context.Context, id string) error
 }
 
 // ServersHandlers groups methods under the "servers." namespace.
@@ -120,7 +120,7 @@ func (s ServersHandlers) ToggleFavorite(_ context.Context, params json.RawMessag
 
 // TestLatency probes one server (id != "") or every server (id == "").
 // Results are published to the hub as probe.result events.
-func (s ServersHandlers) TestLatency(_ context.Context, params json.RawMessage) (any, error) {
+func (s ServersHandlers) TestLatency(ctx context.Context, params json.RawMessage) (any, error) {
 	if s.Svc == nil {
 		return struct{}{}, nil
 	}
@@ -128,5 +128,5 @@ func (s ServersHandlers) TestLatency(_ context.Context, params json.RawMessage) 
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	return struct{}{}, s.Svc.TestLatency(p.ID)
+	return struct{}{}, s.Svc.TestLatencyContext(ctx, p.ID)
 }

@@ -1,10 +1,12 @@
 package clashapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -55,6 +57,42 @@ func (c *Client) SetMode(ctx context.Context, mode string) error {
 
 func (c *Client) CloseConnections(ctx context.Context) error {
 	return c.do(ctx, http.MethodDelete, "/connections", nil, nil)
+}
+
+func (c *Client) WatchRejects(ctx context.Context, receive func(string)) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/logs?level=debug", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+	client := http.Client{Transport: c.http.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("clash event stream: status %d", resp.StatusCode)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(nil, 1<<20)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if !bytes.Contains(line, []byte("reject")) {
+			continue
+		}
+		var event struct {
+			Type    string `json:"type"`
+			Payload string `json:"payload"`
+		}
+		if json.Unmarshal(line, &event) == nil && event.Type == "debug" && strings.HasSuffix(event.Payload, " => reject") && ctx.Err() == nil {
+			receive(event.Payload)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return io.EOF
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {

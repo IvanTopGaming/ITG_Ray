@@ -4,6 +4,7 @@ import (
 	"log/slog"
 
 	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/configgen"
 )
 
 // ClampMTU returns mtu when 576 <= mtu <= 9000, otherwise 0 ("use OS
@@ -22,25 +23,14 @@ func ClampMTU(mtu int) int {
 	return mtu
 }
 
-// ResolveDNS picks the DNS server list used by the runtime. Mode=="custom"
-// uses the configured Servers (when non-empty); any other case falls back
-// to ["1.1.1.1","8.8.8.8"] (Cloudflare + Google — mirrors the GUI's pre-
-// Tier-2b defaults for backward compatibility). Tier 2b's runtime defense
-// in depth: the frontend already gates Mode=="custom" on a non-empty
-// Servers entry, but a hand-edited config.json could still arrive with
-// Mode=="custom" and an empty Servers list — that case still gets the
-// fallback rather than wedging the runtime on a missing DNS entry.
 func ResolveDNS(d config.DNS) []string {
-	if d.Mode == "custom" && len(d.Servers) > 0 {
-		out := make([]string, len(d.Servers))
-		copy(out, d.Servers)
-		return out
+	if d.Validate() != nil {
+		return nil
 	}
 	if d.Mode == "custom" {
-		slog.Info("chainctl: DNS Mode=custom with empty Servers, falling back to defaults",
-			slog.String("scope", "chainctl.network"))
+		return []string{d.Servers[0]}
 	}
-	return []string{"1.1.1.1", "8.8.8.8"}
+	return []string{"1.1.1.1"}
 }
 
 // MapIPv6Strategy translates the user-facing config.Network.IPv6Mode value
@@ -67,7 +57,7 @@ func FakeIPv6Range(mode string) string {
 	if mode == "disabled" {
 		return ""
 	}
-	return "fc00::/18"
+	return configgen.FakeIPv6Range
 }
 
 // TunIPv6OrDefault returns cidr when non-empty, else the built-in default

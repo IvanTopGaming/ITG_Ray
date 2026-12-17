@@ -12,9 +12,10 @@ import (
 )
 
 type fakeRouting struct {
-	mode   string
-	calls  []string
-	setErr error
+	mode     string
+	calls    []string
+	setErr   error
+	closeErr error
 }
 
 func (f *fakeRouting) Mode(context.Context) (string, error) { return f.mode, nil }
@@ -28,7 +29,7 @@ func (f *fakeRouting) SetMode(_ context.Context, m string) error {
 }
 func (f *fakeRouting) CloseConnections(context.Context) error {
 	f.calls = append(f.calls, "close")
-	return nil
+	return f.closeErr
 }
 
 func routingSvc(t *testing.T, connected bool, api RoutingAPI) (*RunService, <-chan hub.Event) {
@@ -93,9 +94,39 @@ func (*unreachableRouting) Mode(context.Context) (string, error) {
 	return "", errors.New(`clash api GET /configs: dial tcp 127.0.0.1:13356: connect: connection refused`)
 }
 
-func TestGetRoutingMode_ChainWithoutClashAPIReportsRule(t *testing.T) {
+func TestGetRoutingMode_ChainWithoutClashAPIReportsError(t *testing.T) {
 	svc, _ := routingSvc(t, true, &unreachableRouting{})
 	m, err := svc.GetRoutingMode()
-	require.NoError(t, err)
-	require.Equal(t, "rule", m)
+	require.Error(t, err)
+	require.Empty(t, m)
+}
+
+func TestPublishRoutingModeRequiresConfirmedCurrentSession(t *testing.T) {
+	api := &fakeRouting{mode: "direct"}
+	svc, events := routingSvc(t, true, api)
+	require.NoError(t, svc.PublishRoutingMode("previous"))
+	require.Empty(t, events)
+	require.NoError(t, svc.PublishRoutingMode(""))
+	require.Equal(t, "direct", (<-events).Payload["mode"])
+	api.mode = "invalid"
+	require.Error(t, svc.PublishRoutingMode(""))
+	require.Empty(t, events)
+	svc.d.Routing = &unreachableRouting{}
+	require.Error(t, svc.PublishRoutingMode(""))
+	require.Empty(t, events)
+	checks := 0
+	svc.d.Routing = api
+	api.mode = "global"
+	svc.d.Connected = func() bool { checks++; return checks == 1 }
+	require.ErrorIs(t, svc.PublishRoutingMode(""), errSessionChanged)
+	require.Empty(t, events)
+}
+
+func TestRoutingCloseFailureReportsPartialChange(t *testing.T) {
+	api := &fakeRouting{closeErr: errors.New("close failed")}
+	svc, events := routingSvc(t, true, api)
+	require.ErrorContains(t, svc.SetRoutingMode("direct"), "applied")
+	e := <-events
+	require.Equal(t, "direct", e.Payload["mode"])
+	require.Equal(t, false, e.Payload["connectionsClosed"])
 }

@@ -1,13 +1,10 @@
 package main
 
 import (
-	"context"
 	"fmt"
-	"net"
-	"sync"
-	"time"
 
-	"github.com/itg-team/itg-ray/internal/latency"
+	"github.com/itg-team/itg-ray/internal/bindings"
+	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/spf13/cobra"
 )
@@ -37,32 +34,13 @@ func newServerCmd() *cobra.Command {
 	srv.AddCommand(&cobra.Command{
 		Use:   "test-latency",
 		Short: "TCP-connect probe for every server",
-		RunE: func(*cobra.Command, []string) error {
-			all, err := server.Load(serversPath())
-			if err != nil {
-				return err
-			}
-			sem := make(chan struct{}, 16)
-			var wg sync.WaitGroup
-			mu := sync.Mutex{}
-			for i := range all {
-				wg.Go(func() {
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					addr := net.JoinHostPort(all[i].Vless.Address, fmt.Sprintf("%d", all[i].Vless.Port))
-					d, err := latency.TCPConnect(context.Background(), addr, 5*time.Second)
-					mu.Lock()
-					defer mu.Unlock()
-					if err != nil {
-						all[i].LatencyMS = nil
-					} else {
-						ms := int(d / time.Millisecond)
-						all[i].LatencyMS = &ms
-					}
-				})
-			}
-			wg.Wait()
-			return server.Save(serversPath(), all)
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			h := hub.New()
+			defer h.Close()
+			svc := bindings.NewServersService(bindings.ServersDeps{
+				ServerStore: server.FileStore{Path: serversPath()}, StoreLock: bindings.NewDataLock(dataDir), Hub: h,
+			})
+			return svc.TestLatencyContext(commandContext(cmd), "")
 		},
 	})
 

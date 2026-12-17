@@ -29,7 +29,7 @@ func TestBuildSingbox_TunMode(t *testing.T) {
 	require.Equal(t, "ITGRay-TUN", in0["interface_name"])
 	require.Equal(t, true, in0["auto_route"])
 	addr := in0["address"].([]any)
-	require.Equal(t, "198.18.0.1/15", addr[0])
+	require.Equal(t, "198.18.0.1/30", addr[0])
 }
 
 func TestBuildSingbox_TunMode_LocalProxyInbounds(t *testing.T) {
@@ -118,7 +118,7 @@ func TestBuildSingbox_TunMode_IPv6Address(t *testing.T) {
 
 	in0 := doc["inbounds"].([]any)[0].(map[string]any)
 	addr := in0["address"].([]any)
-	require.Equal(t, []any{"198.18.0.1/15", "fdfe:dcba:9876::1/126"}, addr)
+	require.Equal(t, []any{"198.18.0.1/30", "fdfe:dcba:9876::1/126"}, addr)
 }
 
 func TestBuildSingbox_TunMode_NoIPv6WhenUnset(t *testing.T) {
@@ -136,5 +136,5 @@ func TestBuildSingbox_TunMode_NoIPv6WhenUnset(t *testing.T) {
 	require.NoError(t, json.Unmarshal(b, &doc))
 
 	in0 := doc["inbounds"].([]any)[0].(map[string]any)
-	require.Equal(t, []any{"198.18.0.1/15"}, in0["address"].([]any))
+	require.Equal(t, []any{"198.18.0.1/30"}, in0["address"].([]any))
 }

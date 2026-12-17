@@ -46,8 +46,12 @@ func countRules(groups []rules.Group) int {
 }
 
 func Encode(name string, groups []rules.Group) (string, error) {
-	if countRules(groups) == 0 {
+	n := countRules(groups)
+	if n == 0 {
 		return "", ErrEmpty
+	}
+	if n > maxRules {
+		return "", ErrTooLarge
 	}
 	norm := make([]rules.Group, len(groups))
 	for i, g := range groups {
@@ -62,6 +66,9 @@ func Encode(name string, groups []rules.Group) (string, error) {
 	b, err := json.Marshal(wireEnvelope{V: CurrentSchema, Kind: "rules", Name: name, Groups: norm})
 	if err != nil {
 		return "", fmt.Errorf("ruleshare: marshal: %w", err)
+	}
+	if len(b) > maxPayloadBytes {
+		return "", ErrTooLarge
 	}
 	return ImportPrefix + base64.RawURLEncoding.EncodeToString(b), nil
 }

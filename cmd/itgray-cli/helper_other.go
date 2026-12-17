@@ -4,4 +4,4 @@ package main
 
 import "errors"
 
-func currentUserSID() (string, error) { return "", errors.New("Windows-only") }
+func helperOwnerSID(uint32) (string, error) { return "", errors.New("Windows-only") }

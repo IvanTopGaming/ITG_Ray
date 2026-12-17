@@ -172,10 +172,14 @@ func Fetch(ctx context.Context, opt FetchOptions) (FetchResult, error) {
 		}
 		return FetchResult{}, fe
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	const maxBody = 10 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		// Connection dropped mid-body — retryable.
 		return FetchResult{}, &FetchError{Transient: true, Err: err}
+	}
+	if len(body) > maxBody {
+		return FetchResult{}, &FetchError{Err: fmt.Errorf("subscription exceeds %d bytes", maxBody)}
 	}
 	return FetchResult{
 		Body:    string(body),

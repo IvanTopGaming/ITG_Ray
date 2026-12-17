@@ -60,12 +60,14 @@ func ParseXray(body string) (ParseResult, error) {
 			}
 			var out xrayOutbound
 			if json.Unmarshal(raw, &out) != nil {
+				result.reason("invalid Xray outbound fields")
 				result.Invalid++
 				continue
 			}
-			nodes, complex, invalid := parseXrayOutbound(out)
+			nodes, reason, invalid := result.parseXrayOutbound(out)
 			result.Invalid += invalid
-			if complex {
+			if reason != "" {
+				result.reason(reason)
 				result.Skipped["xray-complex"]++
 				continue
 			}
@@ -95,41 +97,49 @@ func ParseXray(body string) (ParseResult, error) {
 	return result, nil
 }
 
-func parseXrayOutbound(out xrayOutbound) ([]vless.Config, bool, int) {
+func (r *ParseResult) parseXrayOutbound(out xrayOutbound) ([]vless.Config, string, int) {
+	if out.Mux.Enabled {
+		return nil, "Xray mux", 0
+	}
 	if out.ProxySettings.Tag != "" || out.Stream.Sockopt.DialerProxy != "" {
-		return nil, true, 0
+		return nil, "Xray chained outbound", 0
 	}
 	var settings xraySettings
 	if json.Unmarshal(out.Settings, &settings) != nil {
-		return nil, false, 1
+		r.reason("invalid Xray settings")
+		return nil, "", 1
 	}
 	endpoints := settings.VNext
 	if settings.Address != "" {
 		endpoints = []xrayEndpoint{{Address: settings.Address, Port: settings.Port, Users: []xrayUser{settings.xrayUser}}}
 	}
 	if len(endpoints) == 0 {
-		return nil, false, 1
+		r.reason("missing Xray endpoint")
+		return nil, "", 1
 	}
 	base := vless.Config{Remark: strings.TrimSpace(out.Tag), Encryption: "none"}
-	supported, valid := applyXrayStream(&base, out.Stream)
-	if !supported {
-		return nil, true, 0
+	reason, valid := applyXrayStream(&base, out.Stream)
+	if reason != "" {
+		return nil, reason, 0
 	}
 	if !valid {
-		return nil, false, 1
+		r.reason("invalid Xray transport or security settings")
+		return nil, "", 1
 	}
 	var configs []vless.Config
 	invalid := 0
 	for _, endpoint := range endpoints {
 		if strings.TrimSpace(endpoint.Address) == "" || endpoint.Port < 1 || endpoint.Port > 65535 || len(endpoint.Users) == 0 {
+			r.reason("invalid Xray endpoint")
 			invalid++
 			continue
 		}
 		for _, user := range endpoint.Users {
 			if hasJSONValue(user.Reverse) {
-				return nil, true, 0
+				return nil, "Xray reverse", 0
 			}
 			if strings.TrimSpace(user.ID) == "" {
+				r.reason("missing Xray user ID")
 				invalid++
 				continue
 			}
@@ -141,14 +151,14 @@ func parseXrayOutbound(out xrayOutbound) ([]vless.Config, bool, int) {
 			if user.Encryption != "" {
 				c.Encryption = user.Encryption
 			}
-			if _, err := c.Normalize(); err != nil || c.Flow != user.Flow {
+			if !r.compatible(&c) {
 				invalid++
 				continue
 			}
 			configs = append(configs, c)
 		}
 	}
-	return configs, false, invalid
+	return configs, "", invalid
 }
 
 func hasJSONValue(raw json.RawMessage) bool {
@@ -157,9 +167,11 @@ func hasJSONValue(raw json.RawMessage) bool {
 }
 
 func safeProtocol(protocol string) string {
-	protocol = strings.ToLower(protocol)
-	if len(protocol) > 32 || !validScheme(protocol) {
-		return "unknown"
+	switch p := strings.ToLower(protocol); p {
+	case "vmess", "vless", "trojan", "ss", "ssr", "shadowsocks", "shadowsocksr", "hysteria", "hysteria2", "hy2",
+		"tuic", "wireguard", "wg", "ssh", "http", "https", "socks", "socks5", "anytls", "naive", "shadowtls",
+		"direct", "block", "dns", "selector", "urltest", "xray-complex", "singbox-complex":
+		return p
 	}
-	return protocol
+	return "unknown"
 }

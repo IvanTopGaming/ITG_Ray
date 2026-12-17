@@ -1,9 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -81,17 +81,17 @@ func TestProviderRule_UserDisabledServerFallsToGeneralRules(t *testing.T) {
 func TestProviderRule_DownServerNeverFallsBackToAnotherServer(t *testing.T) {
 	orig := lookupServerIPv4
 	t.Cleanup(func() { lookupServerIPv4 = orig })
-	lookupServerIPv4 = func(host string) (string, error) {
+	lookupServerIPv4 = func(ctx context.Context, host string) (string, error) {
 		if host == "203.0.113.2" {
 			return "", errors.New("no such host")
 		}
-		return orig(host)
+		return orig(ctx, host)
 	}
 	f := newProviderFixture(t, []server.Server{boundSrv("m1", "203.0.113.1"), boundSrv("x2", "203.0.113.2")}, providerRule("p1", "srv x2"))
 	sb, _ := f.build(t, chainctl.ModeTUN)
-	require.True(t, strings.HasPrefix(ruleOutbound(sb, "app-p1"), "block"), ruleOutbound(sb, "app-p1"))
+	require.Equal(t, "reject", ruleOutbound(sb, "app-p1"))
 	sbProxy, _ := f.build(t, chainctl.ModeSysProxy)
-	require.True(t, strings.HasPrefix(ruleOutbound(sbProxy, "app-p1"), "block"), ruleOutbound(sbProxy, "app-p1"))
+	require.Equal(t, "reject", ruleOutbound(sbProxy, "app-p1"))
 }
 
 func TestProviderRule_BoundToActiveServerUsesMainProxy(t *testing.T) {

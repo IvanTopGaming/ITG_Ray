@@ -60,7 +60,7 @@ func (e errStub) Error() string { return string(e) }
 
 var errFail = errStub("forced failure")
 
-func (f *fakeHelper) StartChain(_ context.Context, _, _ []byte, mode Mode) error {
+func (f *fakeHelper) StartChain(_ context.Context, _, _ []byte, mode Mode, _ SessionOptions) error {
 	f.mu.Lock()
 	delay := f.startChainDelay
 	f.mu.Unlock()

@@ -3,15 +3,15 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/itg-team/itg-ray/internal/bridge/protocol"
 )
 
-// Run is the surface RunHandlers needs from bindings.RunService. The
-// real *bindings.RunService satisfies it directly. Reconnect /
-// SwitchMode are deferred — the Electron renderer (dashStore.ts) only
-// calls Connect / Disconnect today; reconnect is composed in the
-// renderer as Disconnect+Connect.
 type Run interface {
 	Connect(serverID, mode string) error
+	Reconnect(ctx context.Context, serverID, mode string) error
 	Disconnect() error
 	SetRoutingMode(mode string) error
 	GetRoutingMode() (string, error)
@@ -25,6 +25,37 @@ type RunHandlers struct {
 type runConnectParams struct {
 	ServerID string `json:"serverId"`
 	Mode     string `json:"mode"`
+}
+
+func (r RunHandlers) Reconnect(ctx context.Context, params json.RawMessage) (any, error) {
+	var p protocol.RunReconnectParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.ServerID) == "" {
+		return nil, errors.New("serverId required")
+	}
+	if p.Mode != "tun" && p.Mode != "sysproxy" {
+		return nil, errors.New("invalid connection mode")
+	}
+	if r.Svc == nil {
+		return nil, errors.New("run service unavailable")
+	}
+	return struct{}{}, r.Svc.Reconnect(ctx, p.ServerID, p.Mode)
+}
+
+func (r RunHandlers) SwitchMode(ctx context.Context, params json.RawMessage) (any, error) {
+	var p protocol.RunSwitchModeParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
+	}
+	if p.Mode != "tun" && p.Mode != "sysproxy" {
+		return nil, errors.New("invalid connection mode")
+	}
+	if r.Svc == nil {
+		return nil, errors.New("run service unavailable")
+	}
+	return struct{}{}, r.Svc.Reconnect(ctx, "", p.Mode)
 }
 
 // Connect kicks off a connect attempt for the given server in the given

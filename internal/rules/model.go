@@ -7,6 +7,8 @@ import (
 	"net"
 	"regexp"
 	"strings"
+
+	"github.com/itg-team/itg-ray/internal/geo"
 )
 
 // Action is a rule verdict.
@@ -97,6 +99,13 @@ func (r *Rule) Validate() error {
 	if r.Conditions.IsEmpty() {
 		return errors.New("rule.conditions cannot be all-empty")
 	}
+	for i, protocol := range r.Conditions.Protocols {
+		switch protocol {
+		case "tcp", "udp", "icmp", "tls", "http", "quic", "dns", "stun", "bittorrent", "dtls", "ssh", "rdp", "ntp":
+		default:
+			return fmt.Errorf("rule.conditions.protocols[%d] %q invalid", i, protocol)
+		}
+	}
 	for i, p := range r.Conditions.Ports {
 		if p.Single != 0 && (p.From != 0 || p.To != 0) {
 			return fmt.Errorf("rule.conditions.ports[%d] cannot set both Single and From/To", i)
@@ -128,8 +137,9 @@ func (r *Rule) Validate() error {
 		}
 	}
 	for i, g := range r.Conditions.Geo {
-		if !(strings.HasPrefix(g, "geosite:") || strings.HasPrefix(g, "geoip:")) {
-			return fmt.Errorf("rule.conditions.geo[%d] %q must start with geosite: or geoip:", i, g)
+		kind, name, ok := strings.Cut(g, ":")
+		if !ok || (kind != "geosite" && kind != "geoip") || !geo.ValidTag(kind+"-"+name) {
+			return fmt.Errorf("rule.conditions.geo[%d] %q must have geosite: or geoip: and a valid tag", i, g)
 		}
 	}
 	return nil
@@ -175,11 +185,23 @@ func (m Model) Validate() error {
 	if !m.DefaultAction.Valid() {
 		return fmt.Errorf("model.default_action %q invalid", m.DefaultAction)
 	}
+	seen := make(map[string]bool)
+	groups := make(map[string]bool)
 	for gi := range m.Groups {
+		id := m.Groups[gi].ID
+		if groups[id] {
+			return fmt.Errorf("duplicate group id %q", id)
+		}
+		groups[id] = true
 		for ri := range m.Groups[gi].Rules {
-			if err := m.Groups[gi].Rules[ri].Validate(); err != nil {
+			r := &m.Groups[gi].Rules[ri]
+			if err := r.Validate(); err != nil {
 				return fmt.Errorf("group %q: %w", m.Groups[gi].Name, err)
 			}
+			if seen[r.ID] {
+				return fmt.Errorf("duplicate rule id %q", r.ID)
+			}
+			seen[r.ID] = true
 		}
 	}
 	return nil

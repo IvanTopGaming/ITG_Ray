@@ -5,43 +5,33 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
+	"time"
 
-	"github.com/itg-team/itg-ray/internal/configgen"
+	"github.com/itg-team/itg-ray/internal/chainctl"
+	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/connectplan"
 	"github.com/itg-team/itg-ray/internal/core"
+	"github.com/itg-team/itg-ray/internal/geo"
+	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/refresh"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/subscription"
 	"github.com/spf13/cobra"
 )
 
-// resolveServerIPv4 resolves host to an IPv4 literal via the system resolver.
-// It is called BEFORE any TUN/DNS hijack is installed, so the lookup goes
-// through the host's normal LAN DNS path (not FakeIP). This lets xray dial an
-// IP literal and avoids a TUN → sing-box → FakeIP → xray loop in helper mode.
-// If host is already an IP literal, net.LookupIP returns it as-is.
-func resolveServerIPv4(host string) (string, error) {
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return "", fmt.Errorf("lookup %q: %w", host, err)
-	}
-	for _, ip := range ips {
-		if v4 := ip.To4(); v4 != nil {
-			return v4.String(), nil
-		}
-	}
-	return "", fmt.Errorf("no IPv4 address for server host %q", host)
-}
-
 // startRefreshDriver spawns the refresh.Driver as a background goroutine
 // using a child context derived from parent. The returned cleanup function
 // cancels the child ctx and blocks until the driver returns. Caller must
 // `defer cleanup()` so cancellation runs before parent ctx unwinds.
 func startRefreshDriver(parent context.Context) func() {
+	h := hub.New()
 	d := refresh.NewDriver(refresh.Config{
+		DataDir:      dataDir,
+		ApplyRouting: cliRules(h).ApplyProviderRouting,
 		ResolveInput: subscription.NewInputResolver(dataDir, Version),
 		Subs:         &subscription.FileStore{Path: subsPath()},
 		ServersPath:  serversPath(),
@@ -56,6 +46,7 @@ func startRefreshDriver(parent context.Context) func() {
 	return func() {
 		cancel()
 		<-done
+		h.Close()
 	}
 }
 
@@ -67,118 +58,109 @@ func newRunCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "start sing-box + xray chain pointing at the given server",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			all, err := server.Load(serversPath())
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer cancel()
+			path := filepath.Join(dataDir, "config.json")
+			mode := chainctl.ModeSysProxy
+			if useHelper {
+				mode = chainctl.ModeTUN
+			}
+			builder := connectplan.Builder{
+				DataDir: dataDir, ConfigPath: path, Geo: geo.NewManager(dataDir, nil),
+				TunName: tunName, XrayPort: xrayPort, Clash: useHelper,
+				Override: func(n *config.Network) {
+					if cmd.Flags().Changed("socks-port") {
+						n.SysProxy.SOCKSPort = socksPort
+					}
+					if cmd.Flags().Changed("tun-ipv4") {
+						n.TUN.IPv4CIDR = tunIPv4
+					}
+				},
+			}
+			plan, err := builder.Prepare(ctx, &server.Server{ID: serverID}, mode)
 			if err != nil {
 				return err
 			}
-			var srv *server.Server
-			for i := range all {
-				if all[i].ID == serverID {
-					srv = &all[i]
-					break
-				}
-			}
-			if srv == nil {
-				return fmt.Errorf("server id %q not found", serverID)
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
 			if useHelper {
-				sbCfg, err := configgen.BuildSingbox(&configgen.SingboxInput{
-					Mode:          configgen.ModeTun,
-					FakeIP:        true,
-					TunName:       tunName,
-					TunIPv4:       tunIPv4,
-					XraySOCKSHost: "127.0.0.1",
-					XraySOCKSPort: xrayPort,
-					Rules:         loadRules(),
+				return runHelper(ctx, plan.Singbox, plan.Xray, tunName, chainctl.SessionOptions{
+					ServerID: serverID, AllowLAN: plan.Network.AllowLAN, KillSwitch: plan.KillSwitch.Enabled, Revision: plan.Revision, PeerDomains: plan.PeerDomains,
 				})
-				if err != nil {
-					return err
-				}
-				serverIP, err := resolveServerIPv4(srv.Vless.Address)
-				if err != nil {
-					return fmt.Errorf("resolve server host %q: %w", srv.Vless.Address, err)
-				}
-				xrCfg, err := configgen.BuildXray(&configgen.XrayInput{Server: srv.Vless, ServerIP: serverIP, SocksPort: xrayPort})
-				if err != nil {
-					return err
-				}
-				sess, err := startHelperSession(ctx, srv, sbCfg, xrCfg, tunName)
-				if err != nil {
-					return fmt.Errorf("helper session: %w", err)
-				}
-				defer sess.cleanup(context.Background())
-
-				stopRefresh := startRefreshDriver(ctx)
-				defer stopRefresh()
-				slog.Info("helper session up", slog.String("session", sess.sessionID))
-				fmt.Fprintln(os.Stderr, "TUN-mode VPN is up via helper. Logs:")
-				fmt.Fprintln(os.Stderr, `  C:\ProgramData\ITG Ray\Helper\runtime\sing-box.log`)
-				fmt.Fprintln(os.Stderr, `  C:\ProgramData\ITG Ray\Helper\runtime\xray.log`)
-				fmt.Fprintln(os.Stderr, "Ctrl+C to stop.")
-
-				return waitForSignalNoMgr()
 			}
-			return runWithSysProxy(ctx, srv, socksPort, xrayPort)
+			mgr := core.NewManager()
+			if err := mgr.Start(ctx, plan.Singbox, plan.Xray); err != nil {
+				return err
+			}
+			stopRefresh := startRefreshDriver(ctx)
+			defer stopRefresh()
+			fmt.Fprintf(os.Stderr, "SOCKS5 inbound listening on 127.0.0.1:%d — Ctrl+C to stop\n", plan.Network.SysProxy.SOCKSPort)
+			<-ctx.Done()
+			return mgr.Stop()
 		},
 	}
 	cmd.Flags().StringVar(&serverID, "server", "", "server id (from `server list`)")
-	cmd.Flags().IntVar(&socksPort, "socks-port", 1080, "local SOCKS5 inbound port (sysproxy mode)")
-	cmd.Flags().IntVar(&xrayPort, "xray-port", 1081, "internal xray SOCKS inbound port")
+	cmd.Flags().IntVar(&socksPort, "socks-port", 1080, "override the configured local SOCKS5 inbound port")
+	cmd.Flags().IntVar(&xrayPort, "xray-port", connectplan.DefaultXrayPort, "internal xray SOCKS inbound port")
 	cmd.Flags().BoolVar(&useHelper, "use-helper", false, "use the Helper service to attach a WinTUN adapter (TUN mode)")
-	cmd.Flags().StringVar(&tunName, "tun-name", "ITGRay-TUN", "TUN adapter name (TUN mode)")
-	cmd.Flags().StringVar(&tunIPv4, "tun-ipv4", "198.18.0.1/15", "TUN IPv4 CIDR (TUN mode)")
+	cmd.Flags().StringVar(&tunName, "tun-name", connectplan.DefaultTunName, "TUN adapter name (TUN mode)")
+	cmd.Flags().StringVar(&tunIPv4, "tun-ipv4", config.Defaults().Network.TUN.IPv4CIDR, "TUN IPv4 CIDR (TUN mode)")
 	_ = cmd.MarkFlagRequired("server")
 	return cmd
 }
 
-func runWithSysProxy(ctx context.Context, srv *server.Server, socksPort, xrayPort int) error {
-	sbCfg, err := configgen.BuildSingbox(&configgen.SingboxInput{
-		Mode:             configgen.ModeSysProxy,
-		SocksInboundPort: socksPort,
-		XraySOCKSHost:    "127.0.0.1",
-		XraySOCKSPort:    xrayPort,
-		Rules:            loadRules(),
-	})
-	if err != nil {
-		return err
+func watchHelper(ctx context.Context, h chainctl.HelperClient, interval time.Duration, guardRequested bool) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var failed error
+	disconnect := func() error {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return errors.Join(failed, h.StopChain(cleanup))
 	}
-	serverIP, err := resolveServerIPv4(srv.Vless.Address)
-	if err != nil {
-		return fmt.Errorf("resolve server host %q: %w", srv.Vless.Address, err)
+	for {
+		select {
+		case <-ctx.Done():
+			return disconnect()
+		case <-ticker.C:
+			check, cancel := context.WithTimeout(ctx, 4*time.Second)
+			st, err := h.ServiceStatus(check)
+			cancel()
+			if ctx.Err() != nil {
+				continue
+			}
+			if err != nil {
+				if failed == nil {
+					failed = fmt.Errorf("helper status unavailable: %w", err)
+					fmt.Fprintln(os.Stderr, failed, "— Ctrl+C to disconnect.")
+				}
+				continue
+			}
+			if st.Running {
+				if guardRequested && !st.GuardActive {
+					if failed == nil {
+						failed = errors.New("helper could not confirm network protection")
+						fmt.Fprintln(os.Stderr, failed, "— Ctrl+C to disconnect.")
+					}
+					continue
+				}
+				failed = nil
+				continue
+			}
+			failed = errors.New("helper chain stopped unexpectedly")
+			if st.GuardActive {
+				fmt.Fprintln(os.Stderr, failed, "— network protection remains active. Ctrl+C to disconnect.")
+				ticker.Stop()
+				continue
+			}
+			if st.CleanupPending {
+				if guardRequested {
+					fmt.Fprintln(os.Stderr, failed, "— network protection unconfirmed. Ctrl+C to disconnect.")
+					ticker.Stop()
+					continue
+				}
+				return disconnect()
+			}
+			return failed
+		}
 	}
-	xrCfg, err := configgen.BuildXray(&configgen.XrayInput{Server: srv.Vless, ServerIP: serverIP, SocksPort: xrayPort})
-	if err != nil {
-		return err
-	}
-	mgr := core.NewManager()
-	if err := mgr.Start(ctx, sbCfg, xrCfg); err != nil {
-		return err
-	}
-	stopRefresh := startRefreshDriver(ctx)
-	defer stopRefresh()
-	slog.Info("running sysproxy", slog.Int("socks", socksPort), slog.String("server", srv.Name))
-	fmt.Fprintf(os.Stderr, "SOCKS5 inbound listening on 127.0.0.1:%d — Ctrl+C to stop\n", socksPort)
-	return waitForSignal(mgr)
-}
-
-func waitForSignal(mgr *core.Manager) error {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	<-sig
-	if err := mgr.Stop(); err != nil && !errors.Is(err, context.Canceled) {
-		return err
-	}
-	return nil
-}
-
-func waitForSignalNoMgr() error {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	<-sig
-	return nil
 }

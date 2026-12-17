@@ -25,7 +25,7 @@ func (f *fakeHelper) rec(op string) error {
 	return nil
 }
 
-func (f *fakeHelper) StartChain(_ context.Context, _, _ []byte, _ chainctl.Mode) error {
+func (f *fakeHelper) StartChain(_ context.Context, _, _ []byte, _ chainctl.Mode, _ chainctl.SessionOptions) error {
 	return f.rec("StartChain")
 }
 func (f *fakeHelper) StopChain(_ context.Context) error              { return f.rec("StopChain") }
@@ -79,7 +79,7 @@ func TestLazyHelper_TeardownReportsUnavailable(t *testing.T) {
 	require.Error(t, l.RouteRestore(ctx))
 	require.Error(t, l.DnsRestore(ctx))
 	// A required op still errors.
-	require.Error(t, l.StartChain(ctx, nil, nil, chainctl.ModeTUN))
+	require.Error(t, l.StartChain(ctx, nil, nil, chainctl.ModeTUN, chainctl.SessionOptions{}))
 }
 
 func TestLazyHelper_ReusesConnectionThenRedialsOnError(t *testing.T) {

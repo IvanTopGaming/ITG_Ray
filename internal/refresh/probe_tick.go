@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/logging"
 	"github.com/itg-team/itg-ray/internal/server"
 )
@@ -28,9 +29,16 @@ func (d *Driver) probeOnce(ctx context.Context) {
 	}()
 	start := d.now()
 
-	d.serversMu.Lock()
-	snapshot, err := server.Load(d.serversPath)
-	d.serversMu.Unlock()
+	snapshot, err := func() ([]server.Server, error) {
+		d.serversMu.Lock()
+		defer d.serversMu.Unlock()
+		release, err := datastore.Acquire(ctx, d.commit.Dir)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return server.Load(d.serversPath)
+	}()
 	if err != nil {
 		d.log.Error("refresh probe: load servers failed",
 			slog.String("scope", "refresh"),
@@ -92,6 +100,12 @@ func (d *Driver) probeOnce(ctx context.Context) {
 	// IDs we still know about, save back.
 	d.serversMu.Lock()
 	defer d.serversMu.Unlock()
+	release, err := datastore.Acquire(ctx, d.commit.Dir)
+	if err != nil {
+		d.log.Error("lock latency store failed", "err", err)
+		return
+	}
+	defer release()
 	current, err := server.Load(d.serversPath)
 	if err != nil {
 		d.log.Error("refresh probe: reload servers failed",
@@ -105,13 +119,13 @@ func (d *Driver) probeOnce(ctx context.Context) {
 		byID[current[i].ID] = i
 	}
 	var ok, failed int
-	for _, r := range results {
+	for i, r := range results {
 		if r.ID == "" {
 			continue
 		}
 		idx, found := byID[r.ID]
-		if !found {
-			continue // server was deleted between snapshot and apply
+		if !found || !current[idx].SameEndpoint(&snapshot[i]) {
+			continue
 		}
 		current[idx].LatencyMS = r.LatencyP
 		if r.LatencyP == nil {
@@ -119,6 +133,9 @@ func (d *Driver) probeOnce(ctx context.Context) {
 		} else {
 			ok++
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	if err := server.Save(d.serversPath, current); err != nil {
 		d.log.Error("refresh probe: save servers failed",

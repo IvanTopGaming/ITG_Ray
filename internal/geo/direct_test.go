@@ -1,14 +1,32 @@
 package geo
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sagernet/sing-box/common/srs"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	"github.com/stretchr/testify/require"
 )
+
+func sampleSRS(name string) []byte {
+	var out bytes.Buffer
+	set := option.PlainRuleSet{Rules: []option.HeadlessRule{{
+		Type: C.RuleTypeDefault, DefaultOptions: option.DefaultHeadlessRule{DomainKeyword: []string{name}},
+	}}}
+	if err := srs.Write(&out, set, C.RuleSetVersionCurrent); err != nil {
+		panic(err)
+	}
+	return out.Bytes()
+}
 
 func TestDirectURL(t *testing.T) {
 	cases := map[string]string{
@@ -33,7 +51,7 @@ func TestResolve_Direct_DownloadsAndCaches(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write([]byte("SRS-BYTES"))
+		_, _ = w.Write(sampleSRS("SRS-BYTES"))
 	}))
 	defer srv.Close()
 
@@ -48,12 +66,10 @@ func TestResolve_Direct_DownloadsAndCaches(t *testing.T) {
 	if p == "" {
 		t.Fatal("no path returned")
 	}
-	if b, _ := os.ReadFile(p); string(b) != "SRS-BYTES" {
+	if b, _ := os.ReadFile(p); !bytes.Equal(b, sampleSRS("SRS-BYTES")) {
 		t.Fatalf("cached bytes = %q", b)
 	}
-	if want := filepath.Join(m.DataDir, "geo", "custom", "geosite-category-ru.srs"); p != want {
-		t.Fatalf("cache path = %q, want %q", p, want)
-	}
+	require.Equal(t, filepath.Join(m.DataDir, "geo", "custom"), filepath.Dir(filepath.Dir(p)))
 
 	if _, err := m.Resolve(context.Background(), src, []string{"geosite-category-ru"}); err != nil {
 		t.Fatalf("second Resolve: %v", err)
@@ -87,7 +103,7 @@ func TestResolve_Direct_MissingTagErrors(t *testing.T) {
 func TestResolve_Direct_CategoryFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/geosite-category-ru.srs") {
-			_, _ = w.Write([]byte("CAT-RU"))
+			_, _ = w.Write(sampleSRS("CAT-RU"))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -99,15 +115,15 @@ func TestResolve_Direct_CategoryFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if b, _ := os.ReadFile(got["geosite-ru"]); string(b) != "CAT-RU" {
+	if b, _ := os.ReadFile(got["geosite-ru"]); !bytes.Equal(b, sampleSRS("CAT-RU")) {
 		t.Fatalf("fallback bytes = %q", b)
 	}
 }
 
-func TestResolve_Direct_BestEffort_SkipsMissing(t *testing.T) {
+func TestResolve_Direct_PartialBatchRejected(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/geoip-ru.srs") {
-			_, _ = w.Write([]byte("GEOIP"))
+			_, _ = w.Write(sampleSRS("GEOIP"))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -117,14 +133,42 @@ func TestResolve_Direct_BestEffort_SkipsMissing(t *testing.T) {
 	m := NewManager(t.TempDir(), nil)
 	src := Source{Preset: PresetCustom, CustomURL: srv.URL}
 	got, err := m.Resolve(context.Background(), src, []string{"geoip-ru", "geosite-nope"})
-	if err != nil {
-		t.Fatalf("best-effort should not error when one tag succeeds: %v", err)
-	}
-	if got["geoip-ru"] == "" {
-		t.Fatal("geoip-ru should have been cached")
-	}
-	if _, ok := got["geosite-nope"]; ok {
-		t.Fatal("missing tag must be skipped, not present")
+	require.ErrorContains(t, err, "geosite-nope")
+	require.Nil(t, got)
+}
+
+func TestCustomSourcesAndFailedRefresh(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/geoip-ru.srs") {
+			_, _ = w.Write([]byte("invalid rule set"))
+			return
+		}
+		_, _ = w.Write(sampleSRS(r.URL.Path))
+	}))
+	defer srv.Close()
+	m := NewManager(t.TempDir(), nil)
+	a, b := Source{PresetCustom, srv.URL + "/a"}, Source{PresetCustom, srv.URL + "/b"}
+	tags := []string{"geoip-ru"}
+	first, err := m.Resolve(t.Context(), a, tags)
+	require.NoError(t, err)
+	second, err := m.Resolve(t.Context(), b, tags)
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+	require.NoError(t, m.Refresh(t.Context(), b, tags))
+	current, err := m.CurrentPaths(b, tags)
+	require.NoError(t, err)
+	require.Equal(t, second, current)
+	require.Error(t, m.Refresh(t.Context(), b, []string{"geoip-ru", "geosite-broken"}))
+	srv.Close()
+	still, err := m.Resolve(t.Context(), b, tags)
+	require.NoError(t, err)
+	require.Equal(t, second, still)
+}
+
+func TestLimitedStream(t *testing.T) {
+	for _, n := range []int{9, 10, 11} {
+		_, err := copyLimited(t.Context(), io.Discard, strings.NewReader(strings.Repeat("x", n)), 10, nil)
+		require.Equal(t, n > 10, err != nil)
 	}
 }
 

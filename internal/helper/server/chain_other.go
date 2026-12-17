@@ -33,3 +33,5 @@ func readChainCounters(_ context.Context) (uint64, uint64, bool) {
 func IsChainActive() bool { return false }
 
 func IsCleanupPending() bool { return false }
+
+func sessionStatus(*ServiceStatusResult, bool) {}

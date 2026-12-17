@@ -2,10 +2,10 @@ package refresh
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"time"
 
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/logging"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/subscription"
@@ -19,6 +19,12 @@ import (
 // instead of waiting the full update interval.
 func (d *Driver) syncOne(ctx context.Context, sub subscription.Stored) (retryable bool) {
 	start := d.now()
+	release, err := datastore.LockSource(ctx, d.commit.Dir, sub.ID)
+	if err != nil {
+		d.log.Warn("refresh source lock failed", "id", sub.ID, "err", logging.RedactError(err))
+		return ctx.Err() == nil
+	}
+	defer release()
 	incoming, meta, syncErr := d.syncWithRetry(ctx, sub)
 	if ctx.Err() != nil {
 		return false
@@ -30,44 +36,12 @@ func (d *Driver) syncOne(ctx context.Context, sub subscription.Stored) (retryabl
 		if ctx.Err() != nil {
 			return false
 		}
-		subs, err := d.subs.Load()
+		_, committed, err = d.commit.Apply(ctx, sub, incoming, meta, syncErr, d.now())
 		if err != nil {
-			d.log.Error("refresh sync: load subscriptions failed", slog.String("scope", "refresh"), slog.String("id", sub.ID), slog.String("err", logging.RedactError(err)))
-			return true
+			d.log.Error("refresh commit failed", "scope", "refresh", "id", sub.ID, "err", logging.RedactError(err))
+			return ctx.Err() == nil
 		}
-		found := false
-		for _, current := range subs {
-			if current.ID == sub.ID && current.URL == sub.URL {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-		if syncErr == nil {
-			existing, err := server.Load(d.serversPath)
-			if err != nil {
-				d.recordMeta(ctx, sub, "error", "load servers: "+truncate(err.Error(), lastStatusMaxLen))
-				d.log.Error("refresh sync: load servers failed", slog.String("scope", "refresh"), slog.String("id", sub.ID), slog.String("err", logging.RedactError(err)))
-				return true
-			}
-			merged := server.Merge(existing, incoming, sub.ID)
-			if err := server.Save(d.serversPath, merged); err != nil {
-				d.recordMeta(ctx, sub, "error", "save servers: "+truncate(err.Error(), lastStatusMaxLen))
-				d.log.Error("refresh sync: save servers failed", slog.String("scope", "refresh"), slog.String("id", sub.ID), slog.String("err", logging.RedactError(err)))
-				return true
-			}
-		}
-		var headers *subscription.Headers
-		if syncErr == nil {
-			headers = &meta.Headers
-		}
-		if err := d.subs.UpdateMeta(sub.ID, sub.URL, d.now(), meta.Status, truncate(meta.Message, lastStatusMaxLen), headers); err != nil {
-			d.log.Error("refresh sync: update meta failed", slog.String("scope", "refresh"), slog.String("id", sub.ID), slog.String("err", logging.RedactError(err)))
-		}
-		committed = true
-		return subscription.IsTransient(syncErr)
+		return committed && subscription.IsTransient(syncErr)
 	}()
 	if committed {
 		d.log.Info("refresh sync done", slog.String("scope", "refresh"), slog.String("id", sub.ID), slog.String("status", meta.Status), slog.String("message", truncate(meta.Message, 80)), slog.Duration("duration", d.now().Sub(start)))
@@ -115,20 +89,8 @@ func (d *Driver) syncWithRetry(ctx context.Context, sub subscription.Stored) ([]
 	}
 }
 
-// recordMeta is a small helper that respects ctx-cancel for shutdown.
-// ui is intentionally omitted — recordMeta is only used for pre-sync
-// failures where there is no fresh Userinfo to write.
-func (d *Driver) recordMeta(ctx context.Context, sub subscription.Stored, status, message string) {
-	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return
-	}
-	if err := d.subs.UpdateMeta(sub.ID, sub.URL, d.now(), status, message, nil); err != nil {
-		d.log.Error("refresh sync: update meta failed",
-			slog.String("scope", "refresh"),
-			slog.String("id", sub.ID),
-			slog.String("err", logging.RedactError(err)),
-		)
-	}
+func (d *Driver) interval(s subscription.Stored) time.Duration {
+	return s.Interval(d.defaultSubInterval)
 }
 
 // truncate clips s to at most n bytes; appending "…" (3 bytes in UTF-8) if cut.
@@ -158,10 +120,7 @@ func (d *Driver) runSub(ctx context.Context, s subscription.Stored) {
 		}
 	}()
 
-	interval := time.Duration(s.UpdateInterval)
-	if interval <= 0 {
-		interval = d.defaultSubInterval
-	}
+	interval := d.interval(s)
 
 	d.randMu.Lock()
 	first := time.Duration(d.rand.Int63n(int64(d.firstSubJitterMax)))
@@ -196,11 +155,16 @@ func (d *Driver) runSub(ctx context.Context, s subscription.Stored) {
 			if !found {
 				return
 			}
-			interval = time.Duration(s.UpdateInterval)
-			if interval <= 0 {
-				interval = d.defaultSubInterval
-			}
+			interval = d.interval(s)
 			retryable := d.syncOne(ctx, s)
+			if latest, err := d.loadSubscriptions(); err == nil {
+				for _, sub := range latest {
+					if sub.ID == s.ID && sub.URL == s.URL {
+						interval = d.interval(sub)
+						break
+					}
+				}
+			}
 			timer.Reset(d.nextTick(interval, retryable, &fails))
 		}
 	}

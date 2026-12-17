@@ -6,27 +6,28 @@ import (
 	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/logging"
 	"github.com/itg-team/itg-ray/internal/routebind"
-	"github.com/itg-team/itg-ray/internal/rules"
 	"github.com/itg-team/itg-ray/internal/server"
 )
 
-func watchBindings(h *hub.Hub, store *rules.Store, serversPath string, issues *routebind.Issues) {
+type rebindRules func([]server.Server) (bool, error)
+
+func watchBindings(h *hub.Hub, rebind rebindRules, serversPath string, issues *routebind.Issues) {
 	events := h.Subscribe(64)
 	go func() {
 		for e := range events {
-			onBindingEvent(e, store, serversPath, issues, h.Publish)
+			onBindingEvent(e, rebind, serversPath, issues, h.Publish)
 		}
 	}()
 }
 
-func onBindingEvent(e hub.Event, store *rules.Store, serversPath string, issues *routebind.Issues, publish func(hub.Event)) {
+func onBindingEvent(e hub.Event, rebind rebindRules, serversPath string, issues *routebind.Issues, publish func(hub.Event)) {
 	switch e.Name {
 	case hub.EventSubSynced:
 		servers, err := server.Load(serversPath)
 		if err != nil {
 			return
 		}
-		changed, err := routebind.Apply(store, servers)
+		changed, err := rebind(servers)
 		if err != nil {
 			slog.Warn("rule rebind failed", slog.String("scope", "rules"), slog.String("err", logging.RedactError(err)))
 			return

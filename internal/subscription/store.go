@@ -49,18 +49,30 @@ func lockForPath(path string) *sync.Mutex {
 // LastSyncAt = "0001-01-01T00:00:00Z" in JSON. Use LastSyncAt.IsZero() to
 // distinguish "never synced" from a real timestamp.
 type Stored struct {
-	ID             string     `json:"id"`
-	Name           string     `json:"name"`
-	URL            string     `json:"url"`
-	UserAgent      string     `json:"user_agent,omitempty"`
-	UpdateInterval Duration   `json:"update_interval,omitempty"`
-	LastSyncAt     time.Time  `json:"last_sync_at,omitempty"`
-	LastStatus     string     `json:"last_status,omitempty"`
-	LastMessage    string     `json:"last_message,omitempty"`
-	Upload         int64      `json:"upload,omitempty"`
-	Download       int64      `json:"download,omitempty"`
-	Total          int64      `json:"total,omitempty"`
-	Expire         *time.Time `json:"expire,omitempty"`
+	ID               string     `json:"id"`
+	Name             string     `json:"name"`
+	URL              string     `json:"url"`
+	UserAgent        string     `json:"user_agent,omitempty"`
+	UpdateInterval   Duration   `json:"update_interval,omitempty"`
+	ProviderInterval Duration   `json:"provider_interval,omitempty"`
+	InheritInterval  bool       `json:"inherit_interval,omitempty"`
+	LastSyncAt       time.Time  `json:"last_sync_at,omitempty"`
+	LastStatus       string     `json:"last_status,omitempty"`
+	LastMessage      string     `json:"last_message,omitempty"`
+	Upload           int64      `json:"upload,omitempty"`
+	Download         int64      `json:"download,omitempty"`
+	Total            int64      `json:"total,omitempty"`
+	Expire           *time.Time `json:"expire,omitempty"`
+}
+
+func (s Stored) Interval(fallback time.Duration) time.Duration {
+	if s.ProviderInterval > 0 && (s.InheritInterval || s.UpdateInterval <= 0) {
+		return min(7*24*time.Hour, max(time.Hour, time.Duration(s.ProviderInterval)))
+	}
+	if s.UpdateInterval > 0 {
+		return time.Duration(s.UpdateInterval)
+	}
+	return fallback
 }
 
 func NameFromURL(rawURL string) string {
@@ -125,11 +137,28 @@ func (s FileStore) Load() ([]Stored, error) {
 		slog.Error("sub store parse failed", slog.String("scope", "sub"), slog.String("path", s.Path), slog.String("err", err.Error()))
 		return nil, fmt.Errorf("unmarshal %s: %w", s.Path, err)
 	}
+	if err := validateIDs(env.Subs); err != nil {
+		return nil, err
+	}
 	return env.Subs, nil
+}
+
+func validateIDs(subs []Stored) error {
+	seen := make(map[string]bool, len(subs))
+	for _, s := range subs {
+		if strings.TrimSpace(s.ID) == "" || seen[s.ID] {
+			return errors.New("empty or duplicate subscription id")
+		}
+		seen[s.ID] = true
+	}
+	return nil
 }
 
 // Save replaces the file atomically. Empty slice is allowed (file becomes {"subs":[]}).
 func (s FileStore) Save(subs []Stored) error {
+	if err := validateIDs(subs); err != nil {
+		return err
+	}
 	if subs == nil {
 		subs = []Stored{}
 	}
@@ -162,6 +191,10 @@ func (s FileStore) UpdateMeta(id, sourceURL string, at time.Time, status, messag
 		subs[i].LastMessage = message
 		var ui *Userinfo
 		if headers != nil {
+			subs[i].ProviderInterval = 0
+			if hours := headers.UpdateInterval; hours > 0 {
+				subs[i].ProviderInterval = Duration(time.Duration(min(hours, 168)) * time.Hour)
+			}
 			if title := cleanProfileTitle(headers.ProfileTitle); title != "" {
 				subs[i].Name = title
 			}

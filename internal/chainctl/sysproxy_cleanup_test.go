@@ -11,6 +11,153 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type interruptedProxy struct{ *fakeSysproxy }
+
+func (interruptedProxy) CheckApplied() error { return errFail }
+
+type journalProxy struct{ *fakeSysproxy }
+
+func (p journalProxy) RestorePending() (bool, error) { return p.IsSet() }
+
+type recoveryHelper struct {
+	*fakeHelper
+	state ChainState
+	err   error
+}
+
+func (h *recoveryHelper) ServiceStatus(context.Context) (ChainState, error) {
+	return h.state, h.err
+}
+
+func TestReconcileTUNWithPreviousProxyJournal(t *testing.T) {
+	for _, step := range []string{"running", "restore-error", "pending"} {
+		t.Run(step, func(t *testing.T) {
+			c, fh, _, _ := setup(t)
+			state := ChainState{SessionID: "tun-id", ServerID: "a", Mode: ModeTUN, GuardActive: true, Running: step != "pending", CleanupPending: step == "pending"}
+			c.d.Helper = &recoveryHelper{fakeHelper: fh, state: state}
+			proxy := journalProxy{&fakeSysproxy{on: true, clearIneffective: step == "restore-error"}}
+			c.d.Sysproxy = proxy
+			require.NoError(t, c.Reconcile(t.Context()))
+			defer func() { _ = c.Stop(context.Background()) }()
+			status, _, mode, info := c.SessionStatus()
+			require.Equal(t, ModeTUN, mode)
+			require.Equal(t, state.SessionID, info.ID)
+			require.True(t, info.GuardActive)
+			if step == "running" {
+				require.Equal(t, hub.StatusConnected, status)
+				require.Equal(t, 1, proxy.ClearCalls())
+			} else {
+				require.Equal(t, hub.StatusError, status)
+				require.True(t, info.CleanupPending)
+				require.Error(t, c.Start(t.Context(), "a", ModeTUN))
+				if step == "pending" {
+					require.Zero(t, proxy.ClearCalls())
+				}
+				proxy.clearIneffective = true
+				require.Error(t, c.Stop(t.Context()))
+				_, _, _, retry := c.SessionStatus()
+				require.True(t, retry.CleanupPending)
+				require.False(t, retry.GuardActive)
+				proxy.clearIneffective = false
+			}
+			require.NoError(t, c.Stop(t.Context()))
+			on, err := proxy.RestorePending()
+			require.NoError(t, err)
+			require.False(t, on)
+			require.Contains(t, fh.calls, "StopChain")
+		})
+	}
+}
+
+func TestTUNRetryRequiresStopIfPreviousProxyRestoreFails(t *testing.T) {
+	c, fh, h, _ := setup(t)
+	proxy := journalProxy{&fakeSysproxy{on: true, clearIneffective: true}}
+	c.d.Sysproxy = proxy
+	require.NoError(t, c.Reconcile(t.Context()))
+	events := h.Subscribe(16)
+	defer h.Unsubscribe(events)
+	defer func() { _ = c.Stop(context.Background()) }()
+	require.NoError(t, c.Start(t.Context(), "a", ModeTUN))
+	start := waitForVpnStatus(t, events, string(hub.StatusConnecting), time.Second)
+	next := waitForEvent(t, events, hub.EventVPNStatus, time.Second)
+	require.Equal(t, string(hub.StatusError), next.Payload["status"])
+	require.Equal(t, start.Payload["sessionId"], next.Payload["sessionId"])
+	require.Equal(t, true, next.Payload["cleanupPending"])
+	require.Equal(t, true, next.Payload["guardActive"])
+	status, _, mode, info := c.SessionStatus()
+	require.Equal(t, hub.StatusError, status)
+	require.Equal(t, ModeTUN, mode)
+	require.True(t, info.CleanupPending && info.GuardActive)
+	require.Error(t, c.Start(t.Context(), "a", ModeSysProxy))
+	require.Error(t, c.Stop(t.Context()))
+	require.False(t, fh.running)
+	require.Error(t, c.Start(t.Context(), "a", ModeTUN))
+	proxy.clearIneffective = false
+	require.NoError(t, c.Stop(t.Context()))
+	on, err := proxy.RestorePending()
+	require.NoError(t, err)
+	require.False(t, on)
+	status, _, _, info = c.SessionStatus()
+	require.Equal(t, hub.StatusIdle, status)
+	require.Zero(t, info)
+}
+
+func TestReconcileUnknownModePreservesProxyUntilStop(t *testing.T) {
+	c, fh, _, _ := setup(t)
+	fh.running = true
+	proxy := journalProxy{&fakeSysproxy{on: true}}
+	c.d.Sysproxy = proxy
+	require.NoError(t, c.Reconcile(t.Context()))
+	status, _, _, info := c.SessionStatus()
+	require.Equal(t, hub.StatusError, status)
+	require.True(t, info.CleanupPending)
+	require.Zero(t, proxy.ClearCalls())
+	require.Error(t, c.Start(t.Context(), "a", ModeTUN))
+	require.NoError(t, c.Stop(t.Context()))
+	require.Equal(t, 1, proxy.ClearCalls())
+	require.False(t, fh.running)
+}
+
+func TestStopRechecksUnavailableHelperAfterStartup(t *testing.T) {
+	c, fh, _, _ := setup(t)
+	helper := &recoveryHelper{fakeHelper: fh, err: errFail}
+	c.d.Helper = helper
+	proxy := journalProxy{&fakeSysproxy{on: true}}
+	c.d.Sysproxy = proxy
+	require.ErrorIs(t, c.Reconcile(t.Context()), errFail)
+	require.ErrorIs(t, c.Stop(t.Context()), errFail)
+	require.Zero(t, proxy.ClearCalls())
+	require.Empty(t, fh.calls)
+	helper.err = nil
+	helper.state = ChainState{SessionID: "active", Mode: ModeTUN, Running: true, GuardActive: true}
+	require.NoError(t, c.Stop(t.Context()))
+	require.Contains(t, fh.calls, "StopChain")
+	require.Equal(t, 1, proxy.ClearCalls())
+	status, _, _, info := c.SessionStatus()
+	require.Equal(t, hub.StatusIdle, status)
+	require.Zero(t, info)
+}
+
+func TestReconcileInterruptedProxySetupKeepsStopAvailable(t *testing.T) {
+	c, fh, h, _ := setup(t)
+	fh.running = true
+	proxy := interruptedProxy{&fakeSysproxy{}}
+	c.d.Sysproxy = proxy
+	require.NoError(t, saveSession(c.d.DataDir, sessionRecord{ServerID: "a", Mode: string(ModeSysProxy), At: time.Now()}))
+	events := h.Subscribe(16)
+	defer h.Unsubscribe(events)
+	require.NoError(t, c.Reconcile(t.Context()))
+	st, _, mode, info := c.SessionStatus()
+	require.Equal(t, ModeSysProxy, mode)
+	require.Equal(t, hub.StatusError, st)
+	require.True(t, info.CleanupPending)
+	require.Equal(t, "sysproxy_unconfirmed", waitForEvent(t, events, hub.EventChainError, time.Second).Payload["kind"])
+	require.Zero(t, proxy.ClearCalls())
+	require.NoError(t, c.Stop(t.Context()))
+	require.Equal(t, 1, proxy.ClearCalls())
+	require.False(t, fh.running)
+}
+
 // TestController_BringUp_SysproxySetFails_ClearsProxy pins backend-review
 // finding 1 (CRITICAL): a failed sysproxy.Set during a sysproxy-mode
 // Connect must not leave the OS proxy enabled and pointing at a port

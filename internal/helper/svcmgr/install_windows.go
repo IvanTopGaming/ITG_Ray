@@ -6,7 +6,9 @@
 package svcmgr
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -28,8 +30,29 @@ func Install(name, binPath, desc string) error {
 	defer m.Disconnect() //nolint:errcheck // best-effort cleanup
 
 	if s, err := m.OpenService(name); err == nil {
-		s.Close() //nolint:errcheck,gosec // idempotent existence check; close is best-effort
+		defer func() { _ = s.Close() }()
+		existing, err := s.Config()
+		if err != nil {
+			return fmt.Errorf("read installed service: %w", err)
+		}
+		args, err := windows.DecomposeCommandLine(existing.BinaryPathName)
+		if err != nil || len(args) != 1 {
+			return errors.New("unexpected installed service command; reinstall the helper")
+		}
+		got, err := os.Stat(args[0])
+		if err != nil {
+			return fmt.Errorf("installed service executable: %w", err)
+		}
+		want, err := os.Stat(binPath)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(got, want) {
+			return errors.New("service uses a different executable; reinstall the helper")
+		}
 		return nil
+	} else if !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return fmt.Errorf("open service: %w", err)
 	}
 
 	cfg := mgr.Config{
@@ -65,7 +88,13 @@ func Uninstall(name string) error {
 
 // Start asks SCM to start the service and waits up to 10 s for Running.
 func Start(name string) error {
-	return controlAndWait(name, svc.Running, func(s *mgr.Service) error { return s.Start() })
+	return controlAndWait(name, svc.Running, func(s *mgr.Service) error {
+		err := s.Start()
+		if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			return nil
+		}
+		return err
+	})
 }
 
 // Stop asks SCM to stop the service and waits up to 10 s for Stopped.

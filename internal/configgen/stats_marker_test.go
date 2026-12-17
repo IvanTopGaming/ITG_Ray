@@ -25,7 +25,7 @@ func markedInput() *SingboxInput {
 	return in
 }
 
-func TestBuildSingbox_MarkRulesDeclaresBlockOutboundsAndFindProcess(t *testing.T) {
+func TestBuildSingbox_MarkRulesUsesRejectAndFindProcess(t *testing.T) {
 	raw, err := BuildSingbox(markedInput())
 	require.NoError(t, err)
 	var doc map[string]any
@@ -35,9 +35,10 @@ func TestBuildSingbox_MarkRulesDeclaresBlockOutboundsAndFindProcess(t *testing.T
 		m := o.(map[string]any)
 		tags[m["tag"].(string)] = m["type"].(string)
 	}
-	require.Equal(t, "block", tags["block-ads"])
-	_, disabled := tags["block-off"]
-	require.False(t, disabled)
+	require.NotContains(t, tags, "block")
+	require.NotContains(t, tags, "block-ads")
+	require.Contains(t, string(raw), "itg-rule-ads")
+	require.NotContains(t, string(raw), "itg-rule-off")
 	require.Equal(t, true, doc["route"].(map[string]any)["find_process"])
 }
 
@@ -52,7 +53,8 @@ func TestBuildSingbox_MarkRulesKeepsRuleSetsAndFakeIPDNS(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{"geosite-category-ads-all", "geoip-ru"}, sets)
 	rs := dnsRulesOf(t, markedInput())
-	require.Equal(t, "evaluate", rs[0]["action"])
+	require.Equal(t, "fakeip", rs[0]["server"])
+	require.Contains(t, string(raw), `"action": "resolve"`)
 }
 
 func TestBuildSingbox_UnmarkedHasNoFindProcess(t *testing.T) {
@@ -70,7 +72,7 @@ func TestBuildSingbox_MarkedSafetyLanRuleIsNotDuplicated(t *testing.T) {
 	in := &SingboxInput{
 		Mode: ModeTun, TunName: "ITGRay-TUN", TunIPv4: "198.18.0.1/15",
 		XraySOCKSHost: "127.0.0.1", XraySOCKSPort: 1081,
-		Rules: rules.DefaultModel(), MarkRules: true,
+		Rules: rules.DefaultModel(), MarkRules: true, AllowLAN: true,
 	}
 	raw, err := BuildSingbox(in)
 	require.NoError(t, err)

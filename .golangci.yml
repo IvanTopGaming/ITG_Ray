@@ -49,6 +49,14 @@ linters:
           - gocritic
           - gosec
         path: _test\.go
+      - linters: [gosec]
+        path: ^cmd/itgray-helper/service_windows\.go$
+        text: 'G103:'
+        source: 'windows\.SetInformationJobObject\(job, windows\.JobObjectExtendedLimitInformation, uintptr\(unsafe\.Pointer\(&limits\)\), uint32\(unsafe\.Sizeof\(limits\)\)\)'
+      - linters: [gosec]
+        path: ^internal/helper/wintun/wintun_windows\.go$
+        text: 'G401:'
+        source: 'sum := md5\.Sum\(\[\]byte\("wintun" \+ name\)\)'
     paths:
       - third_party$
       - builtin$

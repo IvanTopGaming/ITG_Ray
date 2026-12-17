@@ -46,7 +46,7 @@ func (f *fakeServers) ToggleFavorite(id string) error {
 	f.gotTogID = id
 	return f.togErr
 }
-func (f *fakeServers) TestLatency(id string) error {
+func (f *fakeServers) TestLatencyContext(_ context.Context, id string) error {
 	f.gotTestID = id
 	return f.testErr
 }

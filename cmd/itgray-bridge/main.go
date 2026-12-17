@@ -24,6 +24,7 @@ import (
 	"github.com/itg-team/itg-ray/internal/bindings"
 	"github.com/itg-team/itg-ray/internal/chainctl"
 	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/geo"
 	"github.com/itg-team/itg-ray/internal/hub"
 	"github.com/itg-team/itg-ray/internal/logging"
@@ -69,6 +70,11 @@ type serverStoreGetter struct{ ss serversFileStore }
 // Get returns the server matching id, or (nil, nil) if not found. Errors
 // from Load propagate. Mirrors cmd/itgray-gui/main.go:250.
 func (g serverStoreGetter) Get(id string) (*server.Server, error) {
+	unlock, err := datastore.Acquire(context.Background(), filepath.Dir(g.ss.path))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	list, err := g.ss.Load()
 	if err != nil {
 		return nil, err
@@ -139,7 +145,7 @@ func main() {
 	// subscriptions.json. The dispatcher runs handlers concurrently, so a
 	// subscription sync and a server edit can otherwise each load the list,
 	// modify their own copy and save, silently dropping the other's change.
-	storeLock := bindings.NewStoreLock()
+	storeLock := bindings.NewDataLock(dataDir)
 
 	var rulesSvc *bindings.RulesService
 	subsSvc := bindings.NewSubsService(bindings.SubsDeps{
@@ -212,7 +218,7 @@ func main() {
 		Issues:      bindingIssues,
 		ServersPath: filepath.Join(dataDir, "servers.json"),
 	})
-	watchBindings(h, ruleStore, filepath.Join(dataDir, "servers.json"), bindingIssues)
+	watchBindings(h, rulesSvc.Rebind, filepath.Join(dataDir, "servers.json"), bindingIssues)
 
 	geoMgr := geo.NewManager(dataDir, func(done, total int64) {
 		h.Publish(hub.Event{
@@ -221,13 +227,14 @@ func main() {
 		})
 	})
 
+	builder := connectionBuilder(dataDir, configPath, ruleStore, geoMgr, bindingIssues)
 	chainCtrl := chainctl.New(&chainctl.Deps{
 		DataDir:      dataDir,
 		ServerStore:  serverStoreGetter{ss: serverStore},
 		Helper:       helperClient,
 		Sysproxy:     sysproxy.New(),
 		Hub:          h,
-		BuildConfigs: buildConfigs(dataDir, configPath, ruleStore, geoMgr, bindingIssues),
+		BuildConfigs: builder.Prepare,
 		Network:      networkLoader,
 		KillSwitch:   killSwitchLoader,
 	})
@@ -237,6 +244,7 @@ func main() {
 	// a no-op on the bridge — the Electron main process owns shutdown via
 	// its "app.quit" ipcMain handler.
 	appSvc := bindings.NewAppService(&bindings.AppDeps{
+		SavedRevision: builder.SavedRevision,
 		DataDir:       dataDir,
 		Version:       handlers.Version,
 		ServerStore:   serverStore,
@@ -254,13 +262,21 @@ func main() {
 	runDeps := bindings.RunDeps{Chain: chainCtrl, Hub: h}
 	if routingClient != nil {
 		runDeps.Routing = routingClient
-		watchRouting(h, routingClient)
 	}
 	runSvc := bindings.NewRunService(runDeps)
+	if routingClient != nil {
+		watchRouting(h, runSvc.PublishRoutingMode)
+	}
 
-	chainConnected := func() bool {
-		st, _, _ := chainCtrl.Status()
-		return st == hub.StatusConnected
+	statsSessionID := func() string {
+		st, _, _, session := chainCtrl.SessionStatus()
+		if st != hub.StatusConnected {
+			return ""
+		}
+		if session.ID == "" {
+			return "legacy"
+		}
+		return session.ID
 	}
 	var statsSvc *bindings.StatsService
 	var statsCollector *stats.Collector
@@ -402,6 +418,8 @@ func main() {
 	run := handlers.RunHandlers{Svc: runSvc}
 	d.Register("run.connect", run.Connect)
 	d.Register("run.disconnect", run.Disconnect)
+	d.Register("run.reconnect", run.Reconnect)
+	d.Register("run.switchMode", run.SwitchMode)
 	d.Register("run.setRoutingMode", run.SetRoutingMode)
 
 	statsH := handlers.StatsHandlers{}
@@ -433,14 +451,7 @@ func main() {
 	// Bus serializes outbound JSON-RPC notifications onto stdout.
 	b := bus.New(out)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sig
-		cancel()
-	}()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 
 	// Start the hub→bus forwarder. Subscribes synchronously (so no
 	// events are lost if the dispatcher delivers a request immediately),
@@ -455,6 +466,8 @@ func main() {
 	// previously wired only in itgray-cli, so the Electron app never
 	// auto-updated subscriptions.
 	refreshDriver := refresh.NewDriver(refresh.Config{
+		DataDir:      dataDir,
+		ApplyRouting: rulesSvc.ApplyProviderRouting,
 		ResolveInput: resolveInput,
 		Subs:         &subStore,
 		ServersPath:  serverStore.path,
@@ -476,7 +489,7 @@ func main() {
 
 	stopStats := func() {}
 	if statsCollector != nil {
-		stopStats = runStats(ctx, h, statsCollector, statsStore, chainConnected)
+		stopStats = runStats(ctx, h, statsCollector, statsStore, statsSessionID, routingClient)
 	}
 
 	// Announce bridge readiness. Renderer gates mutation buttons on
@@ -488,17 +501,27 @@ func main() {
 	// the renderer's first GetSnapshot/vpn:status reflects connected
 	// state instead of forcing the user to reconnect. Safe no-op when
 	// the helper reports idle.
-	chainCtrl.Reconcile(ctx)
+	chainCtrl.ReconcileOnStartup(ctx)
 
-	if err := d.Serve(ctx, os.Stdin, out); err != nil {
-		fmt.Fprintln(os.Stderr, "bridge: serve:", err)
-		os.Exit(1) //nolint:gocritic // fatal serve error: process is exiting, graceful drain is unnecessary
-	}
+	serveErr := d.Serve(ctx, os.Stdin, out)
 
 	// Cancel context so the forwarder goroutine exits its drain loop,
 	// then wait for it to flush any buffered hub events before main
 	// returns (avoids silent drop of notifications queued mid-request).
 	cancel()
-	stopStats()
-	waitFwd()
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		stopStats()
+		waitFwd()
+	}()
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		serveErr = errors.Join(serveErr, errors.New("bridge shutdown timed out draining statistics and events"))
+	}
+	if serveErr != nil {
+		fmt.Fprintln(os.Stderr, "bridge: serve:", serveErr)
+		os.Exit(1)
+	}
 }

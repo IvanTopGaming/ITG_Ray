@@ -9,6 +9,7 @@ import (
 	"log/slog"
 
 	"github.com/itg-team/itg-ray/internal/helper/dns"
+	"github.com/itg-team/itg-ray/internal/helper/undo"
 	"github.com/itg-team/itg-ray/internal/logging"
 )
 
@@ -22,6 +23,11 @@ func NewDnsSetHandler() Handler {
 			return nil, fmt.Errorf("decode args: %w", err)
 		}
 		slog.Info("dns set", slog.String("scope", "helper"), slog.String("interface", s.InterfaceAlias))
+		chainMu.Lock()
+		defer chainMu.Unlock()
+		if activeSess != nil {
+			return nil, fmt.Errorf("cannot change DNS during an active session")
+		}
 		prior, err := dns.Snapshot(s.InterfaceAlias)
 		if err != nil {
 			slog.Error("dns set failed", slog.String("scope", "helper"),
@@ -29,7 +35,9 @@ func NewDnsSetHandler() Handler {
 				slog.String("err", logging.RedactError(err)))
 			return nil, err
 		}
-		if err := dns.Set(s); err != nil {
+		s.InterfaceGUID = prior.InterfaceGUID
+		prior = prior.WithTarget(s)
+		if err := undo.ApplyDNS(undoPath(), prior, s, dns.Set, dns.Restore); err != nil {
 			slog.Error("dns set failed", slog.String("scope", "helper"),
 				slog.String("stage", "set"), slog.String("interface", s.InterfaceAlias),
 				slog.String("err", logging.RedactError(err)))
@@ -49,7 +57,12 @@ func NewDnsRestoreHandler() Handler {
 			return nil, fmt.Errorf("decode args: %w", err)
 		}
 		slog.Info("dns restore", slog.String("scope", "helper"), slog.String("interface", s.InterfaceAlias))
-		if err := dns.Restore(s); err != nil {
+		chainMu.Lock()
+		defer chainMu.Unlock()
+		if activeSess != nil {
+			return nil, fmt.Errorf("cannot change DNS during an active session")
+		}
+		if err := undo.RestoreDNS(undoPath(), s.InterfaceAlias, dns.Restore); err != nil {
 			slog.Error("dns restore failed", slog.String("scope", "helper"),
 				slog.String("interface", s.InterfaceAlias), slog.String("err", logging.RedactError(err)))
 			return nil, err

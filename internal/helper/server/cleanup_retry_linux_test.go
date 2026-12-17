@@ -30,7 +30,7 @@ func TestStopPartialFailureRetainsCleanupWithoutReportingRunning(t *testing.T) {
 	chainMu.Unlock()
 	require.True(t, retained, "failed cleanup must remain retryable")
 	require.False(t, IsChainActive(), "retained cleanup must not be adopted as a running VPN")
-	status, err := NewServiceStatusHandler("test", time.Now(), IsChainActive)(context.Background(), nil)
+	status, err := NewServiceStatusHandler("test", time.Now())(context.Background(), nil)
 	require.NoError(t, err)
 	require.Contains(t, string(status), `"cleanup_pending":true`)
 	_, _, running := readChainCounters(context.Background())
