@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 
 	"github.com/Microsoft/go-winio"
 )
@@ -42,7 +43,7 @@ func Listen(ctx context.Context, name string, d *Dispatcher) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if errors.Is(err, winio.ErrPipeListenerClosed) || ctx.Err() != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return nil
 			}
 			slog.Error("helper: accept", slog.String("err", err.Error()))

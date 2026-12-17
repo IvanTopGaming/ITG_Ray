@@ -76,7 +76,7 @@ the helper the same way.
 
 ## 🔨 Build from source
 
-> Prerequisites: **Go 1.27+**, **Node 22+**, npm. Cross-building the Windows
+> Prerequisites: **Go 1.27+**, **Node.js 22.22.2+ (22.x), 24.15+ (24.x) or 26+**, npm. Cross-building the Windows
 > installer additionally requires **wine**.
 
 ```bash

@@ -199,7 +199,7 @@ export function useHelperState(): UseHelperState {
     isWindows,
     isLinux,
     packageManaged,
-    install:        () => runOp(() => HelperInstall("")),
+    install:        () => runOp(HelperInstall),
     start:          () => runOp(() => HelperStart()),
     stop:           () => runOp(() => HelperStop()),
     restart:        () => runOp(() => HelperRestart()),

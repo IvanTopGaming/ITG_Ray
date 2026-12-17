@@ -33,16 +33,28 @@
   },
   "devDependencies": {
     "@types/auto-launch": "^5.0.5",
-    "@types/node": "^20.0.0",
-    "concurrently": "^8.2.2",
-    "cross-env": "^7.0.3",
-    "electron": "^42.11.18",
-    "electron-builder": "^26.15.3",
-    "typescript": "^5.6.0",
-    "wait-on": "^7.2.0"
+    "@types/node": "^26.6.12",
+    "concurrently": "^10.1.0",
+    "cross-env": "^10.1.0",
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.1",
+    "typescript": "^7.1.2",
+    "wait-on": "^9.5.1"
   },
   "dependencies": {
     "auto-launch": "^5.0.6"
+  },
+  "overrides": {
+    "@electron/asar": "^4.3.4",
+    "app-builder-lib": {
+      "@electron/universal": "^3.0.6"
+    },
+    "minimatch@10": "^11.0.15",
+    "rimraf@2": {
+      "glob": "^15.0.7"
+    },
+    "semver@7": "^7.8.6",
+    "tar@7": "^8.1.9"
   },
   "build": {
     "appId": "com.itgray.app",

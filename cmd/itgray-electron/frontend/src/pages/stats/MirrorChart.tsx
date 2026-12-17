@@ -72,7 +72,9 @@ export function MirrorChart({ series, period }: { series: StatsPoint[]; period: 
               cursor={{ fill: "rgba(255,255,255,0.04)" }}
               contentStyle={{ background: "rgba(10,16,38,0.92)", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 10, fontSize: 11 }}
               labelStyle={{ color: "rgba(255,255,255,0.6)" }}
-              formatter={(value: number, name: string) => [formatBytes(Math.abs(value)), t(`stats.chart.series.${name}`)]}
+              formatter={(value, name) => typeof value === "number"
+                ? [formatBytes(Math.abs(value)), t(`stats.chart.series.${name}`)]
+                : null}
             />
             {mode === "direction" ? (
               <>

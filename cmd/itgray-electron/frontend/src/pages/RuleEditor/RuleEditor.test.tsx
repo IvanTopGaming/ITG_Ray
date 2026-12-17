@@ -75,7 +75,7 @@ function renderCreateEditor(groupId: string) {
 
 // Opens the "+ Add condition" popover and picks an item by its visible label.
 async function addConditionPick(label: RegExp) {
-  await userEvent.click(screen.getByRole("button", { name: /\+ add condition/i }));
+  await userEvent.click(screen.getByRole("button", { name: /^\+\s*add condition$/i }));
   await userEvent.click(screen.getByRole("menuitem", { name: label }));
 }
 
@@ -176,7 +176,7 @@ describe("RuleEditor", () => {
     useRulesMock.mockReturnValue({ ...okRules, groups: [safety, user] });
     renderCreateEditor("user");
     await addConditionPick(/domain matcher/i);
-    await userEvent.click(screen.getByRole("button", { name: /\+ add condition/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^\+\s*add condition$/i }));
     const items = screen.getAllByRole("menuitem").map((el) => el.textContent ?? "");
     expect(items).toHaveLength(5);
     expect(items.some((tx) => /domain matcher/i.test(tx))).toBe(false);

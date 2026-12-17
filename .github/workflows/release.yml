@@ -19,14 +19,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0   # build scripts derive the version via git describe
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -65,7 +65,7 @@ jobs:
           mkdir -p out
           cp dist/ITGRay-*.AppImage dist/ITGRay-*-linux-x64.tar.gz dist/ITGRay-Setup-*.exe out/
           (cd out && sha256sum * > sha256sums.txt && cat sha256sums.txt)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-artifacts
           path: out/*
@@ -78,13 +78,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: release-artifacts
           path: out
-      # Third-party action pinned to a commit SHA (supply-chain hardening);
-      # SHA = v2 tag at time of pinning.
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5
         with:
           draft: true
           prerelease: true

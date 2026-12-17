@@ -55,7 +55,8 @@ func TestFailedLaunchDoesNotExhaustFakeIP(t *testing.T) {
 func TestFakeIPRestart(t *testing.T) {
 	ctx := include.Context(t.Context())
 	newStore := func(v4, v6 netip.Prefix) *fakeip.Store {
-		s := fakeip.NewStore(ctx, nil, v4, v6)
+		s, err := fakeip.NewStore(ctx, nil, v4, v6)
+		require.NoError(t, err)
 		require.NoError(t, s.Start())
 		t.Cleanup(func() { require.NoError(t, s.Close()) })
 		return s

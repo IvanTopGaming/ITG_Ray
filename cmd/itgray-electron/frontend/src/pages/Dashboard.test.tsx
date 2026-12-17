@@ -96,12 +96,12 @@ describe("Dashboard", () => {
     });
     dashDisconnectMock.mockResolvedValue(undefined);
     const { rerender } = renderDash();
-    fireEvent.click(screen.getByRole("button", { name: "Disconnect", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(dashDisconnectMock).toHaveBeenCalledTimes(1));
     expect(dashConnectMock).not.toHaveBeenCalled();
     useDashMock.mockReturnValue(baseDash);
     rerender(<MemoryRouter><Dashboard /></MemoryRouter>);
-    expect(screen.queryByRole("button", { name: "Disconnect", exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Disconnect" })).not.toBeInTheDocument();
     expect(screen.getByText("DISCONNECTED")).toBeInTheDocument();
   });
 
