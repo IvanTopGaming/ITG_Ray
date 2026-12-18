@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/idna"
 )
 
 // FetchError classifies a failed fetch so callers can decide whether a retry
@@ -126,6 +129,47 @@ type FetchResult struct {
 	Raw     http.Header
 }
 
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a.Scheme != b.Scheme || effectivePort(a) != effectivePort(b) {
+		return false
+	}
+	if a.Hostname() == b.Hostname() {
+		return true
+	}
+	hostA, errA := idna.Lookup.ToASCII(a.Hostname())
+	hostB, errB := idna.Lookup.ToASCII(b.Hostname())
+	return errA == nil && errB == nil && hostA == hostB
+}
+
+func checkSubscriptionRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	for _, prev := range via {
+		if sameOrigin(prev.URL, req.URL) {
+			continue
+		}
+		req.URL.User = nil
+		for key := range req.Header {
+			if key != "User-Agent" {
+				delete(req.Header, key)
+			}
+		}
+		break
+	}
+	return nil
+}
+
 // Fetch issues a GET request and returns the body and parsed standard headers.
 // Response body is capped at 10 MiB to defend against malicious upstreams.
 func Fetch(ctx context.Context, opt FetchOptions) (FetchResult, error) {
@@ -158,7 +202,8 @@ func Fetch(ctx context.Context, opt FetchOptions) (FetchResult, error) {
 		opt.Auth(req)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	client := http.Client{CheckRedirect: checkSubscriptionRedirect}
+	resp, err := client.Do(req)
 	if err != nil {
 		// Transport failure (DNS, connection, TLS, our per-fetch timeout) —
 		// nearly always transient.
