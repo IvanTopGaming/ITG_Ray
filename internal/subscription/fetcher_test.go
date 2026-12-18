@@ -135,6 +135,9 @@ func TestSubscriptionRedirectOrigin(t *testing.T) {
 		wantHWID string
 	}{
 		{"https://example.test", "https://EXAMPLE.test:443/sub", "device"},
+		{"https://example.test:0443", "https://example.test/sub", "device"},
+		{"https://example.test:8443", "https://example.test:08443/sub", "device"},
+		{"https://example.test", "https://example.test:08443/sub", ""},
 		{"http://example.test:80", "http://example.test/sub", "device"},
 		{"https://bücher.test", "https://xn--bcher-kva.test/sub", "device"},
 		{"https://σ.test", "https://ς.test/sub", ""},
