@@ -30,6 +30,7 @@ vi.mock("@/lib/settings", () => ({
 }));
 
 import { Dashboard } from "./Dashboard";
+import { ipRefresh, ipReset } from "@/lib/ipStore";
 
 const baseDash = {
   status: "idle",
@@ -186,6 +187,24 @@ describe("Dashboard", () => {
     useDashMock.mockReturnValue({ ...baseDash, helperState: "stopped" });
     renderDash();
     expect(screen.getByText("stopped")).toBeInTheDocument();
+  });
+
+  it("clears the public IP when leaving the connected dashboard", () => {
+    useDashMock.mockReturnValue({ ...baseDash, status: "connected", currentServer: makeServer() });
+    const { unmount } = renderDash();
+    vi.mocked(ipReset).mockClear();
+    unmount();
+    expect(ipReset).toHaveBeenCalledOnce();
+  });
+
+  it("refreshes the public IP after reconnecting in a single render", () => {
+    const connected = { ...baseDash, status: "connected", currentServer: makeServer() };
+    useDashMock.mockReturnValue({ ...connected, connectedAt: 1000 });
+    const { rerender } = renderDash();
+    vi.mocked(ipRefresh).mockClear();
+    useDashMock.mockReturnValue({ ...connected, connectedAt: 2000 });
+    rerender(<MemoryRouter><Dashboard /></MemoryRouter>);
+    expect(ipRefresh).toHaveBeenCalledOnce();
   });
 
   it("shows public IP value when connected", () => {

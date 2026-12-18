@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -67,10 +67,11 @@ export function Dashboard() {
   );
 
   // Drive ipStore based on connection lifecycle.
-  useEffect(() => {
-    if (dash.status === "connected") void ipRefresh();
-    else ipReset();
-  }, [dash.status]);
+  useLayoutEffect(() => {
+    if (dash.status !== "connected") return;
+    void ipRefresh();
+    return ipReset;
+  }, [dash.status, dash.connectedAt, dash.currentServer?.id]);
 
   // Tick second-resolution clock for uptime display while connected.
   const [now, setNow] = useState(Date.now());
