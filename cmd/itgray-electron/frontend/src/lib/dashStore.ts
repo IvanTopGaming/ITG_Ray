@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { ClaimAutoConnect, GetSnapshot } from "@/lib/itg/AppService";
 import { Connect, Disconnect, GetRoutingMode, SetRoutingMode } from "@/lib/itg/RunService";
 import { Update as UpdateSettings } from "@/lib/itg/SettingsService";
-import { seedConnectSnapshotFromSnapshot } from "@/lib/settings";
+import { saveBeforeConnect, seedConnectSnapshotFromSnapshot } from "@/lib/settings";
 import { TestLatency } from "@/lib/itg/ServersService";
 import { EventsOn } from "@/lib/itg/runtime";
 import type { hub } from "@/lib/itg/models";
@@ -485,6 +485,8 @@ async function doConnect(serverId: string): Promise<void> {
       await Disconnect();
       await waitForIdle();
     }
+    const save = saveBeforeConnect();
+    if (save) await save;
     if (gen !== connectGen) return;
     await Connect(serverId, state.mode);
   } catch (err: any) {
@@ -563,6 +565,8 @@ export async function dashSwitchMode(mode: Mode): Promise<void> {
 
 async function doSwitchMode(targetId: string, mode: Mode): Promise<void> {
   try {
+    const save = saveBeforeConnect();
+    if (save) await save;
     await Disconnect();
     await waitForIdle();
     setState({ ...state, mode });
@@ -599,6 +603,8 @@ export async function dashReconnect(serverId: string, mode: Mode): Promise<void>
 
 async function doReconnect(serverId: string, mode: Mode): Promise<void> {
   try {
+    const save = saveBeforeConnect();
+    if (save) await save;
     if (state.status === "connected") {
       await Disconnect();
       await waitForIdle();

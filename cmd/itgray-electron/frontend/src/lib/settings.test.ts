@@ -6,6 +6,11 @@ const getMock = vi.fn();
 const updateMock = vi.fn();
 const eventsOnMock = vi.fn();
 const eventsOffMock = vi.fn();
+const connectMock = vi.fn();
+
+vi.mock('@/lib/itg/RunService', () => ({
+  Connect: (...args: unknown[]) => connectMock(...args),
+}));
 
 vi.mock('@/lib/itg/SettingsService', () => ({
   Get: (...args: unknown[]) => getMock(...args),
@@ -142,6 +147,27 @@ describe('useSettings (mocked SettingsService)', () => {
       ['network', { socksPort: 1080 }],
       ['notifications', { onConnected: false }],
     ]);
+  });
+
+  it.each([false, true])('waits for the stack save before reconnecting (already in flight: %s)', async (started) => {
+    const { dashReconnect } = await import('./dashStore');
+    connectMock.mockReset();
+    getMock.mockResolvedValue({ network: {} });
+    let finish!: () => void;
+    updateMock.mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+    const { result } = renderHook(() => useSettings());
+    await act(async () => { await Promise.resolve(); });
+    act(() => result.current[1]({ tunStack: 'mixed' }));
+    if (started) flushSettings();
+    const reconnect = dashReconnect('demo', 'tun');
+    await Promise.resolve();
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(updateMock).toHaveBeenCalledWith('network', { tunStack: 'mixed' });
+    await act(async () => {
+      finish();
+      await reconnect;
+    });
+    expect(connectMock).toHaveBeenCalledWith('demo', 'tun');
   });
 
   it('flushSettings() forces immediate RPC', async () => {
@@ -441,6 +467,15 @@ describe('reconnect snapshot', () => {
     expect(toast.result.current).toBe(false);
     act(() => snapshotFromConnectedPayload({ mode: 'tun', network: serverDimNetwork }));
     expect(toast.result.current).toBe(false);
+  });
+
+  it('keeps the active TUN stack as the reconnect baseline after reopening', () => {
+    const snap = {
+      status: 'connected', mode: 'tun', session: { tunStack: 'mixed' },
+      settings: { network: { ...serverDimNetwork, tunStack: 'system' } },
+    };
+    seedConnectSnapshotFromSnapshot(snap);
+    expect(renderHook(() => useReconnectNeeded()).result.current).toBe(true);
   });
 
   it('restores a non-default TUN stack on bootstrap', () => {

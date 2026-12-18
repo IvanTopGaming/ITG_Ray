@@ -1043,7 +1043,10 @@ func (c *Controller) reconcile(ctx context.Context, forStop bool) error {
 		"guardActive":     state.GuardActive,
 		"localReady":      true,
 	}
-	if net, nerr := c.d.Network(); nerr == nil && state.Revision.Network == config.Digest(net) {
+	if net, nerr := c.d.Network(); nerr == nil && state.Revision.Network == net.RevisionDigest() {
+		if state.Revision.TUNStack != "" {
+			net.TUN.Stack = state.Revision.TUNStack
+		}
 		payload["network"] = networkSettingsView(net)
 	}
 	c.d.Hub.Publish(hub.Event{

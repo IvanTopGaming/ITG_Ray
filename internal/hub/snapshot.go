@@ -186,6 +186,7 @@ type SessionView struct {
 	CleanupPending      bool     `json:"cleanupPending"`
 	GuardActive         bool     `json:"guardActive"`
 	AppliedRevision     string   `json:"appliedRevision"`
+	TunStack            string   `json:"tunStack,omitempty"`
 	SavedRevision       string   `json:"savedRevision"`
 	ReconnectRequired   bool     `json:"reconnectRequired"`
 	PendingChanges      []string `json:"pendingChanges,omitempty"`

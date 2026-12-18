@@ -37,8 +37,21 @@ func TestPlanTUNStack(t *testing.T) {
 			require.NoError(t, opt.UnmarshalJSONContext(include.Context(t.Context()), plan.Singbox))
 			require.IsType(t, &option.TunInboundOptions{}, opt.Inbounds[0].Options)
 			require.Equal(t, tc.want, opt.Inbounds[0].Options.(*option.TunInboundOptions).Stack)
+			require.Equal(t, tc.want, plan.Revision.TUNStack)
 		})
 	}
+	t.Run("system proxy ignores stack changes", func(t *testing.T) {
+		var revisions []config.Revision
+		for _, stack := range []string{"system", "mixed"} {
+			cfg := config.Defaults()
+			cfg.Network.TUN.Stack = stack
+			require.NoError(t, config.Save(b.ConfigPath, cfg))
+			proxy, err := b.Prepare(t.Context(), &s, chainctl.ModeSysProxy)
+			require.NoError(t, err)
+			revisions = append(revisions, proxy.Revision)
+		}
+		require.Empty(t, revisions[0].Changes(revisions[1]))
+	})
 }
 
 func TestPlanUsesCustomDoTForBothPaths(t *testing.T) {

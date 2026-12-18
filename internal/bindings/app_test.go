@@ -76,7 +76,7 @@ func TestServerViewDistinguishesUnlinkedSubscription(t *testing.T) {
 
 func TestSnapshotShowsPendingChanges(t *testing.T) {
 	dir := t.TempDir()
-	applied := config.Revision{Rules: "v1", Network: "v1"}
+	applied := config.Revision{Rules: "v1", Network: "v1", TUNStack: "system"}
 	saved := applied
 	app := NewAppService(&AppDeps{
 		DataDir: dir, ServerStore: fileServerStore{filepath.Join(dir, "servers.json")},
@@ -94,6 +94,12 @@ func TestSnapshotShowsPendingChanges(t *testing.T) {
 	require.False(t, snap.Session.ReconnectRequired)
 	require.True(t, snap.Session.LocalReady)
 	require.Zero(t, snap.Session.LastProxyDownlinkAt)
+	saved.TUNStack = "mixed"
+	snap, err = app.GetSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, "system", snap.Session.TunStack)
+	require.Equal(t, []string{"network"}, snap.Session.PendingChanges)
+	saved.TUNStack = applied.TUNStack
 	saved.Rules = "v2"
 	snap, err = app.GetSnapshot()
 	require.NoError(t, err)

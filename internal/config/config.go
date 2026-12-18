@@ -22,7 +22,7 @@ type TUN struct {
 	IPv4CIDR string `json:"ipv4_cidr"`
 	IPv6CIDR string `json:"ipv6_cidr"`
 	MTU      int    `json:"mtu"`
-	Stack    string `json:"stack"`
+	Stack    string `json:"stack,omitempty"`
 }
 
 const DefaultTUNStack = "system"

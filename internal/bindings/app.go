@@ -160,12 +160,16 @@ func (a *AppService) GetSnapshot() (hub.Snapshot, error) {
 					StatusUnavailable: info.Unavailable, CleanupPending: info.CleanupPending,
 					LocalReady: st == hub.StatusConnected && !info.Unavailable, LastProxyDownlinkAt: info.LastProxyDownlinkAt,
 					GuardActive: info.GuardActive, AppliedRevision: info.Revision.ID(),
+					TunStack: info.Revision.TUNStack,
 				}
 				if st == hub.StatusConnected && a.d.SavedRevision != nil {
 					saved, err := a.d.SavedRevision(servers, info.ServerID)
 					if err != nil {
 						session.PendingChanges = []string{"unreadable"}
 					} else {
+						if mode != chainctl.ModeTUN {
+							saved.TUNStack = ""
+						}
 						session.SavedRevision = saved.ID()
 						session.PendingChanges = info.Revision.Changes(saved)
 					}

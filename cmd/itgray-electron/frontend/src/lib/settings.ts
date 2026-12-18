@@ -123,11 +123,7 @@ let prevSnapshot: Settings | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let backendFetchStarted = false;
 let eventsRegistered = false;
-// Counter (not bool) so overlapping flushes don't clear the in-flight
-// gate prematurely. Incremented in flushSettings(); decremented in
-// flushNow's finally so an early-return or thrown exception can't
-// leave it stuck above zero.
-let inFlightUpdates = 0;
+const pendingSaves = new Set<Promise<unknown>>();
 let lastConnectSnapshot: NetworkSnapshot | null = null;
 let desiredServerId: string | null = null;
 let currentRulesSignature = '';
@@ -185,7 +181,7 @@ function onSettingsEvent(): void {
   // Update RPC is still in flight. flushNow itself issues a post-flush
   // GetSettings when the counter drops to zero, so dropping the echo
   // here is safe: cross-process drift is picked up on completion.
-  if (pendingPatch !== null || inFlightUpdates > 0) return;
+  if (pendingPatch !== null || pendingSaves.size > 0) return;
   GetSettings()
     .then((view) => {
       const patch = backendToFrontend(view);
@@ -294,6 +290,7 @@ export function seedConnectSnapshotFromSnapshot(snap: {
   status?: string;
   currentServer?: { id?: string } | null;
   mode?: string;
+  session?: { tunStack?: string } | null;
   settings?: { network?: ConnectedNetwork };
 }): void {
   if (snap.status !== 'connected') return;
@@ -303,7 +300,7 @@ export function seedConnectSnapshotFromSnapshot(snap: {
   snapshotFromConnectedPayload({
     serverId: snap.currentServer?.id,
     mode: snap.mode,
-    network: net,
+    network: { ...net, tunStack: snap.session?.tunStack ?? net.tunStack },
   });
 }
 
@@ -445,33 +442,25 @@ function scheduleFlush(): void {
 }
 
 async function flushNow(patch: Partial<Settings>, snap: Settings): Promise<void> {
-  let didDispatch = false;
+  const sections = frontendToBackend(patch);
+  if (sections.size === 0) return;
+  const calls = Array.from(sections, ([section, p]) =>
+    UpdateSettings(section, p as Record<string, any>),
+  );
+  const save = Promise.allSettled(calls);
+  pendingSaves.add(save);
   try {
-    const sections = frontendToBackend(patch);
-    if (sections.size === 0) return;
-    didDispatch = true;
-
-    const calls = Array.from(sections, ([section, p]) =>
-      UpdateSettings(section, p as Record<string, any>),
-    );
-    const results = await Promise.allSettled(calls);
-
-    for (const r of results) {
+    for (const r of await save) {
       if (r.status === 'rejected') {
         console.warn('SettingsService.Update failed', r.reason);
       }
     }
     void snap; // pre-mutation snapshot; reserved for future toast/rollback hook.
   } finally {
-    inFlightUpdates = Math.max(0, inFlightUpdates - 1);
+    pendingSaves.delete(save);
   }
 
-  // Only the last in-flight flush re-syncs from disk. Backend
-  // EventSettings echoes that fired while inFlightUpdates > 0 were
-  // short-circuited; this Get picks up any cross-process changes (CLI
-  // editing config.json, partial-failure rollback) and also implicitly
-  // rolls back optimistic state on rejected writes.
-  if (didDispatch && inFlightUpdates === 0) {
+  if (pendingSaves.size === 0) {
     try {
       const view = await GetSettings();
       const diskPatch = backendToFrontend(view);
@@ -494,8 +483,12 @@ export function flushSettings(): void {
   const snap = prevSnapshot ?? currentState;
   pendingPatch = null;
   prevSnapshot = null;
-  inFlightUpdates += 1;
   void flushNow(patch, snap);
+}
+
+export function saveBeforeConnect(): Promise<unknown[]> | undefined {
+  flushSettings();
+  if (pendingSaves.size > 0) return Promise.all(pendingSaves);
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -509,7 +502,7 @@ export function __resetForTests(): void {
   pendingPatch = null;
   prevSnapshot = null;
   backendFetchStarted = false;
-  inFlightUpdates = 0;
+  pendingSaves.clear();
   lastConnectSnapshot = null;
   desiredServerId = null;
   activeServerEdited = false;

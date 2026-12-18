@@ -212,7 +212,8 @@ func revision(cfg *config.Config, model rules.Model, servers []server.Server, ma
 		}
 	}
 	return config.Revision{
-		Network: config.Digest(cfg.Network), Rules: config.Digest(model), Servers: config.Digest(identities),
+		Network: cfg.Network.RevisionDigest(), TUNStack: cfg.Network.TUN.Stack,
+		Rules: config.Digest(model), Servers: config.Digest(identities),
 		KillSwitch: config.Digest(cfg.KillSwitch), Debug: config.Digest(cfg.Debug), Geo: config.Digest(sets),
 	}
 }
@@ -288,6 +289,9 @@ func (b Builder) Prepare(ctx context.Context, requested *server.Server, mode cha
 	plan.Network, plan.KillSwitch = cfg.Network, cfg.KillSwitch
 	model, bindings := routebind.Resolve(saved, servers)
 	plan.Revision = revision(&cfg, model, servers, srv.ID, nil)
+	if mode != chainctl.ModeTUN {
+		plan.Revision.TUNStack = ""
+	}
 	plan.Singbox, plan.Xray, err = b.build(ctx, srv, mode, &cfg, servers, model, bindings, &plan)
 	return plan, err
 }

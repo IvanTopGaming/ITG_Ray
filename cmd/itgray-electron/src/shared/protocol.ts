@@ -326,6 +326,7 @@ export interface SessionView {
   cleanupPending: boolean;
   guardActive: boolean;
   appliedRevision: string;
+  tunStack?: string;
   savedRevision: string;
   reconnectRequired: boolean;
   pendingChanges?: string[];

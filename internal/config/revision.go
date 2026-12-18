@@ -8,11 +8,17 @@ import (
 
 type Revision struct {
 	Network    string `json:"network"`
+	TUNStack   string `json:"tunStack,omitempty"`
 	Rules      string `json:"rules"`
 	Servers    string `json:"servers"`
 	KillSwitch string `json:"killswitch"`
 	Debug      string `json:"debug"`
 	Geo        string `json:"geo"`
+}
+
+func (n Network) RevisionDigest() string {
+	n.TUN.Stack = ""
+	return Digest(n)
 }
 
 func Digest(value any) string {
@@ -36,8 +42,10 @@ func (r Revision) Changes(saved Revision) []string {
 		return []string{"unknown"}
 	}
 	var changes []string
+	if r.Network != saved.Network || r.TUNStack != saved.TUNStack {
+		changes = append(changes, "network")
+	}
 	for _, item := range []struct{ name, applied, saved string }{
-		{"network", r.Network, saved.Network},
 		{"rules", r.Rules, saved.Rules},
 		{"servers", r.Servers, saved.Servers},
 		{"killswitch", r.KillSwitch, saved.KillSwitch},
