@@ -364,7 +364,7 @@
       "ipv6Disable": "Disable",
       "advancedTun": "Advanced TUN parameters",
       "tunStack": "TUN stack",
-      "tunStackHint": "System is the default. Mixed uses gVisor for UDP and System for TCP. Changes apply on the next TUN connection.",
+      "tunStackHint": "System is the default. Mixed uses gVisor for UDP and System for TCP.",
       "interfaceCidr": "Interface CIDR",
       "interfaceCidrHint": "TUN adapter IPv4 address and subnet. Default 198.18.0.1/15.",
       "interfaceCidrPlaceholder": "198.18.0.1/15",
