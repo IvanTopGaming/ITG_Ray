@@ -460,6 +460,24 @@ describe("Routing page — subscription groups", () => {
     expect(rulesEditGroupMock).not.toHaveBeenCalled();
   });
 
+  it("keeps the selected rule open when a refresh reuses its position for another rule", async () => {
+    const { rerender } = renderRouting();
+    await userEvent.click(screen.getByText("YouTube"));
+    const replacement = { ...provider.rules[0], name: "Ads", action: "block", conditions: { domains: [{ kind: "exact", value: "ads.example" }] } };
+    useRulesMock.mockReturnValue({ defaultAction: "proxy", groups: [safety, user, { ...provider, rules: [replacement] }] });
+    rerender(<MemoryRouter><Routing /></MemoryRouter>);
+    const next = await screen.findByRole("button", { name: /view.*Ads/i });
+    const dialog = within(screen.getByRole("dialog", { name: "YouTube" }));
+    expect(dialog.getByText("suffix: youtube.com")).toBeInTheDocument();
+    expect(dialog.getByText("Proxy")).toBeInTheDocument();
+    expect(dialog.getByText("NL 2")).toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await userEvent.click(next);
+    const updated = within(screen.getByRole("dialog", { name: "Ads" }));
+    expect(updated.getByText("exact: ads.example")).toBeInTheDocument();
+    expect(updated.getByText("Block")).toBeInTheDocument();
+  });
+
   it("shows all values for a disabled group and supports keyboard activation", async () => {
     const regex = `^${"x".repeat(150)}\\.example$`;
     const rule = { ...provider.rules[0], conditions: {

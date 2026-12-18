@@ -41,7 +41,7 @@ export function SubscriptionRuleDialog({ rule, children, onClose }: Props) {
         <div tabIndex={0} className="min-h-0 space-y-4 overflow-y-auto overscroll-contain px-6 py-5 focus-visible:outline-sky-300/60 focus-visible:-outline-offset-2">
           {sections.length === 0 && <p className="text-[13px] text-white/70">{t("ruleEditor.noConditions")}</p>}
           {sections.map(({ key }) => (
-            <section key={key}>
+            <section key={key} className="whitespace-pre-wrap">
               <h3 className="mb-2 flex items-center gap-2 text-[13px] font-medium text-white/90">
                 {t(`ruleEditor.conditions.${key === "domains" ? "domainsCard" : key}`)}
                 <span className="text-[11px] text-white/55">{rule.conditions[key]?.length}</span>

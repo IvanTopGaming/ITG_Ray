@@ -743,6 +743,12 @@ function SortableRuleRow({ rule, group, allGroups }: { rule: RuleView; group: Gr
   );
 }
 
+function actionStyle(action: RuleView["action"]) {
+  return action === "proxy" ? "bg-sky-500/20 text-sky-200"
+    : action === "direct" ? "bg-amber-500/20 text-amber-200"
+    : "bg-rose-500/20 text-rose-200";
+}
+
 function RuleRow({
   rule,
   groupLocked,
@@ -755,7 +761,7 @@ function RuleRow({
   allGroups?: GroupView[];
 }) {
   const { t } = useTranslation();
-  const [viewing, setViewing] = useState(false);
+  const [viewedRule, setViewedRule] = useState<RuleView | null>(null);
   const sourceId = group?.sourceId;
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuCoords, setMenuCoords] = useState<{ left: number; top: number } | null>(null);
@@ -765,10 +771,6 @@ function RuleRow({
   const location = useLocation();
   const highlighted = (location.state as { highlightRuleId?: string } | null)?.highlightRuleId === rule.id;
   void allGroups;
-  const actionStyle =
-    rule.action === "proxy" ? "bg-sky-500/20 text-sky-200"
-    : rule.action === "direct" ? "bg-amber-500/20 text-amber-200"
-    : "bg-rose-500/20 text-rose-200";
 
   useEffect(() => {
     if (!menuOpen || !menuBtnRef.current) return;
@@ -799,7 +801,7 @@ function RuleRow({
   const highlightStyle = highlighted && "ring-1 ring-accent-start/70 shadow-[0_0_18px_-4px_rgba(126,212,255,0.6)]";
   const summary = (
     <>
-      <span className={cn("rounded px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider", actionStyle)}>
+      <span className={cn("rounded px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider", actionStyle(rule.action))}>
         {rule.action}
       </span>
       <span className="text-white/85">{rule.name}</span>
@@ -815,7 +817,7 @@ function RuleRow({
           type="button"
           aria-haspopup="dialog"
           aria-label={t("routing.viewRule", { name: rule.name })}
-          onClick={() => setViewing(true)}
+          onClick={() => setViewedRule(rule)}
           className={cn("group flex w-full items-center gap-3 rounded-md bg-white/[0.04] px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-white/[0.08]", highlightStyle)}
         >
           <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 [overflow-wrap:anywhere]">{summary}</span>
@@ -823,13 +825,13 @@ function RuleRow({
             <Eye className="h-3.5 w-3.5" /> {t("routing.view")}
           </span>
         </button>
-        {viewing && (
-          <SubscriptionRuleDialog rule={rule} onClose={() => setViewing(false)}>
+        {viewedRule && (
+          <SubscriptionRuleDialog rule={viewedRule} onClose={() => setViewedRule(null)}>
             <SourceBadge sourceId={sourceId} />
-            <span className={cn("rounded px-2 py-0.5 text-[11px] font-medium", actionStyle)}>
-              {t(`ruleEditor.actions.${rule.action}`)}
+            <span className={cn("rounded px-2 py-0.5 text-[11px] font-medium", actionStyle(viewedRule.action))}>
+              {t(`ruleEditor.actions.${viewedRule.action}`)}
             </span>
-            <BindingChip rule={rule} fromSource />
+            <BindingChip rule={viewedRule} fromSource />
           </SubscriptionRuleDialog>
         )}
       </>
