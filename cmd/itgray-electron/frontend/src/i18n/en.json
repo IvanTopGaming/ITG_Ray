@@ -601,6 +601,9 @@
       "sourceSkipped": "rule skipped",
       "sourceBlocked": "traffic blocked"
     },
+    "view": "View",
+    "viewRule": "View rule {{name}}",
+    "readOnly": "Only the subscription provider can change this rule.",
     "fromSubscription": "From subscription {{name}}",
     "fromSubscriptionUnknown": "From a subscription"
   },

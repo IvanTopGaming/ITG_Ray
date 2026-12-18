@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, type HTMLAttributes, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Lock, ChevronRight, Plus, MoreHorizontal, GripVertical, Import } from "lucide-react";
+import { Lock, ChevronRight, Eye, Plus, MoreHorizontal, GripVertical, Import } from "lucide-react";
 import { DndContext, DragOverlay, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent, type DragOverEvent, type DragStartEvent } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -20,6 +20,7 @@ import {
 import { Toggle } from "@/components/controls/Toggle";
 import { ConfirmDialog } from "@/components/controls/ConfirmDialog";
 import { ImportRulesModal } from "./ImportRulesModal";
+import { SubscriptionRuleDialog } from "./SubscriptionRuleDialog";
 import { consumePendingImportLink, subscribePendingImport } from "@/lib/deeplinkStore";
 import { cn } from "@/lib/cn";
 import { summarise } from "@/lib/ruleSummary";
@@ -616,7 +617,7 @@ function GroupCard({ group, dragHandle, allGroups }: { group: GroupView; dragHan
           <ul className="flex flex-col gap-1">
             {group.rules.map((r) => (
               <li key={r.id}>
-                <RuleRow rule={r} groupLocked fromSource={!!group.sourceId} />
+                <RuleRow rule={r} groupLocked group={group} />
               </li>
             ))}
           </ul>
@@ -747,15 +748,15 @@ function RuleRow({
   groupLocked,
   group,
   allGroups,
-  fromSource = false,
 }: {
   rule: RuleView;
   groupLocked: boolean;
   group?: GroupView;
   allGroups?: GroupView[];
-  fromSource?: boolean;
 }) {
   const { t } = useTranslation();
+  const [viewing, setViewing] = useState(false);
+  const sourceId = group?.sourceId;
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuCoords, setMenuCoords] = useState<{ left: number; top: number } | null>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
@@ -763,9 +764,6 @@ function RuleRow({
   const navigate = useNavigate();
   const location = useLocation();
   const highlighted = (location.state as { highlightRuleId?: string } | null)?.highlightRuleId === rule.id;
-  // group + allGroups are kept in the signature for backwards compatibility
-  // with parent call sites; the menu no longer reads cross-group context.
-  void group;
   void allGroups;
   const actionStyle =
     rule.action === "proxy" ? "bg-sky-500/20 text-sky-200"
@@ -794,15 +792,57 @@ function RuleRow({
       document.removeEventListener("keydown", esc);
     };
   }, [menuOpen]);
+  const rowProps = {
+    "data-testid": `rule-row-${rule.id}`,
+    "data-highlight": highlighted ? "true" : undefined,
+  };
+  const highlightStyle = highlighted && "ring-1 ring-accent-start/70 shadow-[0_0_18px_-4px_rgba(126,212,255,0.6)]";
+  const summary = (
+    <>
+      <span className={cn("rounded px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider", actionStyle)}>
+        {rule.action}
+      </span>
+      <span className="text-white/85">{rule.name}</span>
+      <BindingChip rule={rule} fromSource={!!sourceId} />
+      <span className="text-[11px] text-white/45">{summarise(rule.conditions, t)}</span>
+    </>
+  );
+  if (sourceId) {
+    return (
+      <>
+        <button
+          {...rowProps}
+          type="button"
+          aria-haspopup="dialog"
+          aria-label={t("routing.viewRule", { name: rule.name })}
+          onClick={() => setViewing(true)}
+          className={cn("group flex w-full items-center gap-3 rounded-md bg-white/[0.04] px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-white/[0.08]", highlightStyle)}
+        >
+          <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 [overflow-wrap:anywhere]">{summary}</span>
+          <span className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-sky-200/85 group-hover:text-sky-100">
+            <Eye className="h-3.5 w-3.5" /> {t("routing.view")}
+          </span>
+        </button>
+        {viewing && (
+          <SubscriptionRuleDialog rule={rule} onClose={() => setViewing(false)}>
+            <SourceBadge sourceId={sourceId} />
+            <span className={cn("rounded px-2 py-0.5 text-[11px] font-medium", actionStyle)}>
+              {t(`ruleEditor.actions.${rule.action}`)}
+            </span>
+            <BindingChip rule={rule} fromSource />
+          </SubscriptionRuleDialog>
+        )}
+      </>
+    );
+  }
   return (
     <motion.div
-      data-testid={`rule-row-${rule.id}`}
-      data-highlight={highlighted ? "true" : undefined}
+      {...rowProps}
       onClick={groupLocked ? undefined : () => navigate(`/routing/${rule.id}`)}
       className={cn(
         "group flex items-center justify-between rounded-md text-[12.5px]",
         groupLocked ? "bg-white/[0.02] px-3 py-2" : "bg-white/[0.04] hover:bg-white/[0.06] cursor-pointer",
-        highlighted && "ring-1 ring-accent-start/70 shadow-[0_0_18px_-4px_rgba(126,212,255,0.6)]",
+        highlightStyle,
       )}
     >
       <motion.div
@@ -814,12 +854,7 @@ function RuleRow({
           groupLocked ? "" : "px-3 py-2",
         )}
       >
-        <span className={cn("rounded px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider", actionStyle)}>
-          {rule.action}
-        </span>
-        <span className="text-white/85">{rule.name}</span>
-        <BindingChip rule={rule} fromSource={fromSource} />
-        <span className="text-[11px] text-white/45">{summarise(rule.conditions, t)}</span>
+        {summary}
       </motion.div>
       {!groupLocked && (
         <div

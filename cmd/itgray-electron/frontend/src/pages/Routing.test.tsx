@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from "vitest";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 
@@ -217,6 +217,7 @@ describe("Routing page — rule click", () => {
     renderRouting();
     await userEvent.click(screen.getByText("Private IPs"));
     expect(navigateMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
 
@@ -410,6 +411,21 @@ describe("moveRuleAcrossGroups", () => {
 });
 
 describe("Routing page — subscription groups", () => {
+  beforeAll(() => {
+    Object.defineProperties(HTMLDialogElement.prototype, {
+      showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
+      close: { configurable: true, value(this: HTMLDialogElement) {
+        this.open = false;
+        this.dispatchEvent(new Event("close"));
+      } },
+    });
+  });
+
+  afterAll(() => {
+    Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+    Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+  });
+
   const provider = {
     id: "src-sub-1",
     name: "Provider rules",
@@ -422,8 +438,57 @@ describe("Routing page — subscription groups", () => {
   };
 
   beforeEach(() => {
+    navigateMock.mockReset();
     rulesEditGroupMock.mockReset();
     useRulesMock.mockReturnValue({ defaultAction: "proxy", groups: [safety, user, provider], loading: false, lastError: null, bootstrapped: true });
+  });
+
+  it("opens a read-only dialog with the selected subscription rule and its binding warning", async () => {
+    renderRouting();
+    await userEvent.click(screen.getByText("YouTube"));
+    const dialog = within(screen.getByRole("dialog", { name: "YouTube" }));
+    expect(dialog.getByText("From subscription okins")).toBeInTheDocument();
+    expect(dialog.getByText("Proxy")).toBeInTheDocument();
+    expect(dialog.getByText("NL 2")).toBeInTheDocument();
+    expect(dialog.getByText(/rule skipped/i)).toBeInTheDocument();
+    expect(dialog.getByText("suffix: youtube.com")).toBeInTheDocument();
+    expect(dialog.queryByRole("textbox")).toBeNull();
+    expect(dialog.getAllByRole("button")).toHaveLength(1);
+    await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(navigateMock).not.toHaveBeenCalled();
+    expect(rulesEditGroupMock).not.toHaveBeenCalled();
+  });
+
+  it("shows all values for a disabled group and supports keyboard activation", async () => {
+    const regex = `^${"x".repeat(150)}\\.example$`;
+    const rule = { ...provider.rules[0], conditions: {
+      domains: [{ kind: "exact", value: "cdn.example" }, { kind: "regex", value: regex }, { kind: "keyword", value: "video" }],
+      ip_cidrs: ["192.0.2.0/24", "2001:db8::/32"], geo: ["geosite:example"],
+      ports: [{ single: 443 }, { from: 8000, to: 8100 }], processes: ["player.exe"], protocols: ["udp"],
+    } };
+    useRulesMock.mockReturnValue({ defaultAction: "proxy", groups: [{ ...provider, enabled: false, rules: [rule] }] });
+    renderRouting();
+    screen.getByRole("button", { name: /view.*YouTube/i }).focus();
+    await userEvent.keyboard("{Enter}");
+    const modal = screen.getByRole<HTMLDialogElement>("dialog");
+    for (const value of ["exact: cdn.example", `regex: ${regex}`, "keyword: video", "192.0.2.0/24", "2001:db8::/32", "geosite:example", "443", "8000:8100", "player.exe", "udp"]) {
+      expect(within(modal).getByText(value)).toBeInTheDocument();
+    }
+    act(() => modal.close());
+    expect(screen.queryByRole("dialog", { hidden: true })).toBeNull();
+    expect(rulesEditGroupMock).not.toHaveBeenCalled();
+  });
+
+  it("shows an empty state for rules without conditions", async () => {
+    const rule = { ...provider.rules[0], action: "direct", conditions: {} };
+    useRulesMock.mockReturnValue({ defaultAction: "proxy", groups: [{ ...provider, rules: [rule] }] });
+    renderRouting();
+    await userEvent.click(screen.getByText("YouTube"));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("Direct")).toBeInTheDocument();
+    expect(dialog.getByText("No conditions specified")).toBeInTheDocument();
+    expect(dialog.queryByText("NL 2")).toBeNull();
   });
 
   it("shows which subscription the group comes from", () => {

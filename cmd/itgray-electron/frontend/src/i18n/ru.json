@@ -610,6 +610,9 @@
       "sourceSkipped": "правило пропускается",
       "sourceBlocked": "трафик блокируется"
     },
+    "view": "Просмотр",
+    "viewRule": "Посмотреть правило «{{name}}»",
+    "readOnly": "Правило из подписки доступно только для просмотра.",
     "fromSubscription": "Из подписки {{name}}",
     "fromSubscriptionUnknown": "Из подписки"
   },
