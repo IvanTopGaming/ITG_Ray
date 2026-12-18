@@ -18,7 +18,7 @@ echo ">> copying wintun.dll"
 cp "$ROOT/third_party/wintun/wintun.dll" "$OUT/wintun.dll"
 
 # sing-box and xray-core are imported as Go modules (see go.mod / internal/core).
-# Build their stock cmd packages for windows/amd64 so the Helper can spawn them
+# Build their cmd packages for windows/amd64 so the Helper can spawn them
 # from C:\Program Files\ITG Ray\ on the VM.
 #
 # sing-box upstream tag set + ldflags come from
@@ -42,11 +42,26 @@ SINGBOX_VERSION="$(cd "$ROOT" && go list -m -f '{{.Version}}' github.com/sagerne
 SINGBOX_LDFLAGS="-s -w -buildid= -X 'github.com/sagernet/sing-box/constant.Version=${SINGBOX_VERSION#v}' -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0"
 
 echo ">> building sing-box.exe (tags=$SINGBOX_TAGS)"
+(
+cd "$ROOT"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+tun="$(go list -m -f '{{.Dir}}' github.com/sagernet/sing-tun)"
+test -f "$tun/tun_windows.go"
+mkdir "$work/src"
+cp -R "$tun" "$work/sing-tun"
+chmod -R u+w "$work/sing-tun"
+printf '%s  %s\n' 6b0afb3a803508975dd9c97bc1d07c3e67f9bfcaba85f3227f3154a6d2e7fb2e "$work/sing-tun/tun_windows.go" | sha256sum -c -
+patch -d "$work/sing-tun" -p1 --batch --fuzz=0 < "$ROOT/scripts/patches/sing-tun-windows.patch"
+cp go.mod go.sum "$work/src/"
+cd "$work/src"
+go mod edit -replace=github.com/sagernet/sing-tun=../sing-tun
 GOOS=windows GOARCH=amd64 go build -mod=mod -trimpath \
     -ldflags "$SINGBOX_LDFLAGS" \
     -tags "$SINGBOX_TAGS" \
     -o "$OUT/sing-box.exe" \
     github.com/sagernet/sing-box/cmd/sing-box
+)
 
 echo ">> building xray.exe"
 GOOS=windows GOARCH=amd64 go build -mod=mod -trimpath \

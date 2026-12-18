@@ -3,12 +3,56 @@ package geo
 import (
 	"archive/zip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
 	"strings"
 )
 
-const runetfreedomZipURL = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/sing-box.zip"
+const (
+	runetfreedomRepo     = "runetfreedom/russia-v2ray-rules-dat"
+	runetfreedomReleases = "https://github.com/" + runetfreedomRepo + "/releases/"
+	runetfreedomZipURL   = runetfreedomReleases + "latest/download/sing-box.zip"
+)
+
+func (m *Manager) recentRunetfreedomZip(ctx context.Context) (*http.Response, error) {
+	const limit = 1 << 20
+	resp, err := m.get(ctx, "https://api.github.com/repos/"+runetfreedomRepo+"/releases?per_page=5", limit)
+	if err != nil {
+		return nil, fmt.Errorf("list Runetfreedom releases: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var releases []struct {
+		Tag        string `json:"tag_name"`
+		Draft      bool
+		Prerelease bool
+		Assets     []struct{ Name, State string }
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(&releases); err != nil {
+		return nil, fmt.Errorf("parse Runetfreedom releases: %w", err)
+	}
+	for _, release := range releases {
+		if release.Draft || release.Prerelease || release.Tag == "" || release.Tag == "." || release.Tag == ".." {
+			continue
+		}
+		for _, asset := range release.Assets {
+			if asset.Name != "sing-box.zip" || asset.State != "uploaded" {
+				continue
+			}
+			address := runetfreedomReleases + "download/" + url.PathEscape(release.Tag) + "/sing-box.zip"
+			archive, err := m.get(ctx, address, maxArchiveBytes)
+			if !errors.Is(err, os.ErrNotExist) {
+				return archive, err
+			}
+			break
+		}
+	}
+	return nil, errors.New("sing-box.zip unavailable in recent Runetfreedom releases (HTTP 404)")
+}
 
 func runetfreedomZipEntry(tag string) string {
 	if strings.HasPrefix(tag, "geoip-") {
@@ -18,11 +62,14 @@ func runetfreedomZipEntry(tag string) string {
 }
 
 func (m *Manager) fetchRunetfreedom(ctx context.Context, b *downloadBatch, tags []string) error {
-	url := runetfreedomZipURL
+	address := runetfreedomZipURL
 	if m.zipURLOverride != "" {
-		url = m.zipURLOverride
+		address = m.zipURLOverride
 	}
-	resp, err := m.get(ctx, url, maxArchiveBytes)
+	resp, err := m.get(ctx, address, maxArchiveBytes)
+	if errors.Is(err, os.ErrNotExist) && address == runetfreedomZipURL {
+		resp, err = m.recentRunetfreedomZip(ctx)
+	}
 	if err != nil {
 		return fmt.Errorf("geo zip: %w", err)
 	}

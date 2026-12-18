@@ -251,7 +251,11 @@ func (p *linuxPolicy) configure(a *StartChainArgs) error {
 		in["auto_route"] = false
 		in["dns_mode"] = "disabled"
 		in["iproute2_table_index"] = p.Table
-		in["route_address"] = []string{"0.0.0.0/0", "::/0"}
+		if p.Guard {
+			in["route_address"] = []string{"::/0"}
+		} else {
+			in["route_address"] = []string{"0.0.0.0/0", "::/0"}
+		}
 		delete(in, "route_exclude_address")
 	}
 	if !found || p.dns == "" {
@@ -348,6 +352,17 @@ func (p *linuxPolicy) check(ctx context.Context) error {
 	p.readRules = policyRules
 	if err := p.verifyRules(p.readRules); err != nil {
 		return err
+	}
+	if p.Guard {
+		if err := netlink.RouteAdd(&netlink.Route{
+			LinkIndex: link.Index,
+			Table:     p.Table,
+			Dst:       &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			Scope:     netlink.SCOPE_LINK,
+			Protocol:  policyProtocol,
+		}); err != nil {
+			return fmt.Errorf("install direct IPv4 TUN route: %w", err)
+		}
 	}
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		rs, err := netlink.RouteListFiltered(family, &netlink.Route{Table: p.Table, LinkIndex: link.Index},

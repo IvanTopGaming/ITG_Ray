@@ -1,0 +1,25 @@
+--- a/tun_windows.go
++++ b/tun_windows.go
+@@ -49,0 +50,8 @@
++func wintunError(stage string, err error) error {
++	var code windows.Errno
++	if errors.As(err, &code) {
++		return fmt.Errorf("%s (0x%08x): %w", stage, uint32(code), err)
++	}
++	return fmt.Errorf("%s: %w", stage, err)
++}
++
+@@ -56,2 +64,2 @@
+-		if !errors.Is(err, os.ErrExist) {
+-			return nil, err
++		if !errors.Is(err, os.ErrExist) && !errors.Is(err, windows.Errno(0x800700b7)) {
++			return nil, wintunError("create Wintun adapter", err)
+@@ -62 +70 @@
+-			return nil, E.Errors(E.Cause(createErr, "create adapter"), E.Cause(err, "open existing adapter"))
++			return nil, E.Errors(wintunError("create Wintun adapter", createErr), wintunError("open existing Wintun adapter", err))
+@@ -71 +79 @@
+-		return nil, err
++		return nil, wintunError("start Wintun session", err)
+@@ -79 +87 @@
+-		return nil, err
++		return nil, wintunError("configure Wintun network settings", err)

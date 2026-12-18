@@ -4,12 +4,86 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+type geoTransport func(*http.Request) (*http.Response, error)
+
+func (fn geoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestRunetfreedomIncompleteRelease(t *testing.T) {
+	const latest = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/sing-box.zip"
+	const previous = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/download/202612180054/sing-box.zip"
+	const metadata = `[
+		{"tag_name":"202612180957","assets":[]},
+		{"tag_name":"draft","draft":true,"assets":[{"name":"sing-box.zip","state":"uploaded"}]},
+		{"tag_name":"beta","prerelease":true,"assets":[{"name":"sing-box.zip","state":"uploaded"}]},
+		{"tag_name":"partial","assets":[{"name":"sing-box.zip","state":"starter"}]},
+		{"tag_name":"202612180054","assets":[{"name":"sing-box.zip","state":"uploaded","browser_download_url":"https://other.example/file"}]}
+	]`
+	archive := buildFixtureZip(t)
+	for _, tc := range []struct {
+		name     string
+		status   int
+		releases string
+		wantErr  string
+	}{
+		{"latest missing", 404, metadata, ""},
+		{"no archive available", 404, "[]", "sing-box.zip"},
+		{"server error", 503, metadata, "http 503"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(t.TempDir(), nil)
+			m.Client.Transport = geoTransport(func(req *http.Request) (*http.Response, error) {
+				resp := &http.Response{StatusCode: 200, Body: http.NoBody}
+				switch {
+				case req.URL.String() == latest:
+					resp.StatusCode = tc.status
+				case req.URL.Host == "api.github.com" && req.URL.Path == "/repos/runetfreedom/russia-v2ray-rules-dat/releases":
+					require.Equal(t, http.StatusNotFound, tc.status)
+					resp.Body = io.NopCloser(strings.NewReader(tc.releases))
+				case req.URL.String() == previous:
+					resp.Body = io.NopCloser(bytes.NewReader(archive))
+				default:
+					t.Fatalf("unexpected URL: %s", req.URL)
+				}
+				return resp, nil
+			})
+			src := Source{Preset: PresetRunetfreedom}
+			tags := []string{"geoip-ru"}
+			paths, err := m.Resolve(t.Context(), src, tags)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, paths)
+				return
+			}
+			require.NoError(t, err)
+			data, err := os.ReadFile(paths["geoip-ru"])
+			require.NoError(t, err)
+			require.Equal(t, sampleSRS("GEOIP-RU"), data)
+			require.NoError(t, m.Refresh(t.Context(), src, []string{"geoip-ru", "geosite-ru"}))
+			require.ErrorContains(t, m.Refresh(t.Context(), src, []string{"geosite-missing"}), "geosite-missing")
+			m.Client.Transport = geoTransport(func(*http.Request) (*http.Response, error) {
+				t.Fatal("expected cached rule set")
+				return nil, nil
+			})
+			cached, err := m.Resolve(t.Context(), src, tags)
+			require.NoError(t, err)
+			require.Equal(t, paths, cached)
+			_, err = m.Resolve(t.Context(), src, []string{"geosite-ru"})
+			require.NoError(t, err)
+		})
+	}
+}
 
 func buildFixtureZip(t *testing.T) []byte {
 	t.Helper()

@@ -194,7 +194,7 @@ func TestLinuxPolicyDualStackAndTransportMarks(t *testing.T) {
 	tun := opt.Inbounds[0].Options.(*option.TunInboundOptions)
 	require.False(t, tun.AutoRoute)
 	require.Equal(t, p.Table, tun.IPRoute2TableIndex)
-	require.Len(t, tun.RouteAddress, 2)
+	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("::/0")}, []netip.Prefix(tun.RouteAddress))
 	require.Equal(t, "198.18.0.2", p.dns)
 	require.EqualValues(t, p.Table, opt.Route.DefaultMark)
 	require.False(t, opt.Route.AutoDetectInterface)
@@ -221,6 +221,10 @@ func TestLinuxPolicyDualStackAndTransportMarks(t *testing.T) {
 	}
 	p.Guard = false
 	require.Len(t, p.rules(), 6)
+	require.NoError(t, p.configure(&args))
+	var unguarded option.Options
+	require.NoError(t, unguarded.UnmarshalJSONContext(include.Context(t.Context()), args.SingboxConfig))
+	require.ElementsMatch(t, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}, unguarded.Inbounds[0].Options.(*option.TunInboundOptions).RouteAddress)
 }
 
 func TestGuardRejectsInterveningForeignRule(t *testing.T) {

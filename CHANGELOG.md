@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2-beta.1] - 2026-12-19
+
+**Update the helper along with the app.** On Arch, upgrading `itgray-bin`
+restarts the running helper automatically.
+
+### Fixed
+- Windows: sing-box now opens the Wintun adapter created by the helper
+  when Windows reports “already exists” as an HRESULT. Startup errors
+  include the failing operation and the Windows error code when available.
+- Linux: TUN starts with Kill Switch enabled. The helper adds the IPv4
+  route directly through the tunnel while protection stays active.
+- If the latest Runetfreedom archive returns HTTP 404, connections and
+  database updates look for `sing-box.zip` in the five most recent
+  releases, skipping drafts and prereleases.
+
 ## [0.2.1-beta.1] - 2026-12-18
 
 **Update the helper along with the app.** The app and helper now use a
