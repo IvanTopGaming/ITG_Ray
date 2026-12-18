@@ -315,7 +315,7 @@ export function Settings() {
               onChange={(e) => update({ dnsCustom: e.target.value })}
               placeholder={t('settings.connection.customDnsPlaceholder')}
               className={cn(
-                'w-full px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white placeholder:text-white/[0.30] outline-none transition-colors',
+                'w-full px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white placeholder:text-white/[0.30] outline-hidden transition-colors',
                 isDnsValid(s.dnsCustom)
                   ? 'border-white/[0.12] focus:border-white/[0.30]'
                   : 'border-danger/50',
@@ -347,7 +347,7 @@ export function Settings() {
             }}
             aria-invalid={!isPortValid(Number(socksPortDraft))}
             className={cn(
-              'w-24 px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white text-center outline-none transition-colors tabular-nums',
+              'w-24 px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white text-center outline-hidden transition-colors tabular-nums',
               isPortValid(Number(socksPortDraft))
                 ? 'border-white/[0.12] focus:border-white/[0.30]'
                 : 'border-danger/50',
@@ -375,7 +375,7 @@ export function Settings() {
             }}
             aria-invalid={!isPortValid(Number(httpPortDraft))}
             className={cn(
-              'w-24 px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white text-center outline-none transition-colors tabular-nums',
+              'w-24 px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white text-center outline-hidden transition-colors tabular-nums',
               isPortValid(Number(httpPortDraft))
                 ? 'border-white/[0.12] focus:border-white/[0.30]'
                 : 'border-danger/50',
@@ -422,7 +422,7 @@ export function Settings() {
               value={s.geoCustomURL}
               onChange={(e) => update({ geoCustomURL: e.target.value })}
               placeholder={t('settings.connection.geoCustomUrlPlaceholder')}
-              className="w-full rounded-[10px] border border-white/[0.10] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white/[0.92] placeholder:text-white/[0.35] focus:border-accent/40 focus:bg-white/[0.06] focus:outline-none"
+              className="w-full rounded-[10px] border border-white/[0.10] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white/[0.92] placeholder:text-white/[0.35] focus:border-accent/40 focus:bg-white/[0.06] focus:outline-hidden"
             />
           </SettingRow>
         </Reveal>
@@ -481,7 +481,7 @@ export function Settings() {
                       value={s.tunCidr}
                       onChange={(e) => update({ tunCidr: e.target.value })}
                       placeholder={t('settings.connection.interfaceCidrPlaceholder')}
-                      className="w-40 px-3 py-1.5 bg-white/[0.06] border border-white/[0.12] rounded-[10px] text-[13px] text-white placeholder:text-white/[0.30] outline-none transition-colors focus:border-white/[0.30] tabular-nums"
+                      className="w-40 px-3 py-1.5 bg-white/[0.06] border border-white/[0.12] rounded-[10px] text-[13px] text-white placeholder:text-white/[0.30] outline-hidden transition-colors focus:border-white/[0.30] tabular-nums"
                     />
                   </SettingRow>
                   <SettingRow label={t('settings.connection.mtu')} hint={t('settings.connection.mtuHint')}>
@@ -505,7 +505,7 @@ export function Settings() {
                       }}
                       aria-invalid={!isMtuValid(Number(tunMtuDraft))}
                       className={cn(
-                        'w-24 px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white text-center outline-none transition-colors tabular-nums',
+                        'w-24 px-3 py-1.5 bg-white/[0.06] border rounded-[10px] text-[13px] text-white text-center outline-hidden transition-colors tabular-nums',
                         isMtuValid(Number(tunMtuDraft))
                           ? 'border-white/[0.12] focus:border-white/[0.30]'
                           : 'border-danger/50',
@@ -558,7 +558,7 @@ export function Settings() {
               const n = Number(e.target.value);
               if (Number.isFinite(n) && n > 0) update({ defaultUpdateInterval: n });
             }}
-            className="w-24 rounded-[10px] border border-white/[0.10] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white/[0.92] tabular-nums focus:border-accent/40 focus:bg-white/[0.06] focus:outline-none"
+            className="w-24 rounded-[10px] border border-white/[0.10] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white/[0.92] tabular-nums focus:border-accent/40 focus:bg-white/[0.06] focus:outline-hidden"
           />
         </SettingRow>
 
@@ -579,7 +579,7 @@ export function Settings() {
             value={s.userAgent}
             placeholder={t('settings.subscriptions.userAgentPlaceholder')}
             onChange={(e) => update({ userAgent: e.target.value })}
-            className="w-full rounded-[10px] border border-white/[0.10] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white/[0.92] placeholder:text-white/[0.35] focus:border-accent/40 focus:bg-white/[0.06] focus:outline-none"
+            className="w-full rounded-[10px] border border-white/[0.10] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white/[0.92] placeholder:text-white/[0.35] focus:border-accent/40 focus:bg-white/[0.06] focus:outline-hidden"
           />
         </SettingRow>
 

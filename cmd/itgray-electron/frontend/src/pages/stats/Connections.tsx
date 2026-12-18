@@ -75,7 +75,7 @@ export function Connections({ visible, onCount }: { visible: boolean; onCount: (
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={t("stats.live.filter")}
-            className="w-full bg-transparent text-[12px] text-white outline-none placeholder:text-white/35"
+            className="w-full bg-transparent text-[12px] text-white outline-hidden placeholder:text-white/35"
           />
         </div>
       </div>

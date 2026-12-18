@@ -166,7 +166,7 @@ export function Logs() {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder={t("logs.search")}
-          className="min-w-[140px] flex-1 rounded-[10px] glass-dim px-3 py-1.5 text-[12.5px] outline-none"
+          className="min-w-[140px] flex-1 rounded-[10px] glass-dim px-3 py-1.5 text-[12.5px] outline-hidden"
         />
         <button
           onClick={() => setWrap((w) => !w)}

@@ -36,7 +36,7 @@
     "@types/node": "^26.6.12",
     "concurrently": "^10.1.0",
     "cross-env": "^10.1.0",
-    "electron": "^45.8.1",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.1",
     "typescript": "^7.1.2",
     "wait-on": "^9.5.1"
@@ -46,15 +46,18 @@
   },
   "overrides": {
     "@electron/asar": "^4.3.4",
+    "@electron/rebuild": {
+      "node-gyp": "^13.2.0"
+    },
     "app-builder-lib": {
-      "@electron/universal": "^3.0.6"
+      "@electron/universal": "^3.0.6",
+      "tar": "^8.1.9"
     },
-    "minimatch@10": "^11.0.15",
+    "minimatch@10": "^11.0.18",
     "rimraf@2": {
-      "glob": "^15.0.7"
+      "glob": "^15.0.8"
     },
-    "semver@7": "^7.8.6",
-    "tar@7": "^8.1.9"
+    "semver@7": "^7.8.6"
   },
   "build": {
     "appId": "com.itgray.app",

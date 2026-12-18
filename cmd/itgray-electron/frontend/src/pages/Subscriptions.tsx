@@ -596,7 +596,7 @@ function SubModal({
               }}
               placeholder={t("subscriptions.urlPlaceholder")}
               className={cn(
-                "w-full rounded-lg border bg-white/[0.04] px-3 py-2 font-mono text-[11px] text-white placeholder:text-white/35 focus:bg-white/[0.06] focus:outline-none",
+                "w-full rounded-lg border bg-white/[0.04] px-3 py-2 font-mono text-[11px] text-white placeholder:text-white/35 focus:bg-white/[0.06] focus:outline-hidden",
                 urlError
                   ? "border-danger/40 focus:border-danger/60"
                   : "border-white/15 focus:border-accent-start/50",
@@ -609,7 +609,7 @@ function SubModal({
               value={userAgent}
               onChange={(e) => { setUserAgent(e.target.value); setSubmitError(null); }}
               placeholder={t("subscriptions.userAgentPlaceholder")}
-              className="w-full rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 font-mono text-[11px] text-white placeholder:text-white/35 focus:border-accent-start/50 focus:bg-white/[0.06] focus:outline-none"
+              className="w-full rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 font-mono text-[11px] text-white placeholder:text-white/35 focus:border-accent-start/50 focus:bg-white/[0.06] focus:outline-hidden"
             />
           </Field>
           <div className="rounded-lg border border-white/[0.08] bg-white/[0.02] p-3 text-[11px] text-white/55">

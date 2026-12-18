@@ -26,7 +26,7 @@ export function RuleIdentityCard({
           value={name}
           onChange={(e) => onName(e.target.value)}
           placeholder={t('ruleEditor.namePlaceholder')}
-          className="min-w-0 flex-1 border-none bg-transparent text-[19px] font-semibold text-white placeholder:text-white/25 focus:outline-none"
+          className="min-w-0 flex-1 border-none bg-transparent text-[19px] font-semibold text-white placeholder:text-white/25 focus:outline-hidden"
         />
         <button
           type="button"
@@ -50,7 +50,7 @@ export function RuleIdentityCard({
         <select
           value={groupId}
           onChange={(e) => onGroup(e.target.value)}
-          className="rounded-full border border-white/15 bg-black/30 px-3 py-1 text-[12px] text-white/90 focus:border-sky-400/50 focus:outline-none"
+          className="rounded-full border border-white/15 bg-black/30 px-3 py-1 text-[12px] text-white/90 focus:border-sky-400/50 focus:outline-hidden"
         >
           {groups.map((g) => (
             <option key={g.id} value={g.id} className="bg-[#150a3d] text-white">

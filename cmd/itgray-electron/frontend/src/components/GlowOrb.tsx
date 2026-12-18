@@ -193,7 +193,7 @@ export const GlowOrb = React.memo(function GlowOrb({
       style={sharedStyle}
       className={cn(
         sharedClasses,
-        "outline-none",
+        "outline-hidden",
         interactive
           ? "cursor-pointer focus-visible:ring-2 focus-visible:ring-accent-start/70 focus-visible:ring-offset-2 focus-visible:ring-offset-bg-1"
           : "cursor-not-allowed",

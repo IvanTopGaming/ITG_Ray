@@ -422,7 +422,7 @@ function AddGroupRow({ onCancel }: { onCancel: () => void }) {
             if (e.key === "Escape") cancel();
           }}
           placeholder={t("routing.newGroupPlaceholder")}
-          className="flex-1 rounded-md border border-white/10 bg-transparent px-2 py-1 text-[13px] outline-none focus:border-sky-400/40"
+          className="flex-1 rounded-md border border-white/10 bg-transparent px-2 py-1 text-[13px] outline-hidden focus:border-sky-400/40"
         />
         <motion.button
           type="button"
@@ -681,7 +681,7 @@ function InlineRename({ initial, onCancel, onCommit }: { initial: string; onCanc
         if (e.key === "Escape") cancel();
       }}
       onBlur={commit}
-      className="rounded-md border border-white/10 bg-transparent px-2 py-0.5 text-[14px] font-medium text-white/90 outline-none focus:border-sky-400/40"
+      className="rounded-md border border-white/10 bg-transparent px-2 py-0.5 text-[14px] font-medium text-white/90 outline-hidden focus:border-sky-400/40"
     />
   );
 }

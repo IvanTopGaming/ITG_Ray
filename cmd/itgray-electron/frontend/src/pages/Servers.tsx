@@ -415,7 +415,7 @@ function SearchInput({
         placeholder={t("servers.searchPlaceholder")}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="w-[200px] bg-transparent text-[12px] text-white placeholder:text-white/35 focus:outline-none"
+        className="w-[200px] bg-transparent text-[12px] text-white placeholder:text-white/35 focus:outline-hidden"
       />
     </div>
   );
@@ -1003,7 +1003,7 @@ function ServerModal({
                     setPasteError(null);
                   }}
                   placeholder={t("servers.pastePlaceholder")}
-                  className="flex-1 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 font-mono text-[11px] text-white placeholder:text-white/35 focus:border-accent-start/50 focus:bg-white/[0.06] focus:outline-none"
+                  className="flex-1 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 font-mono text-[11px] text-white placeholder:text-white/35 focus:border-accent-start/50 focus:bg-white/[0.06] focus:outline-hidden"
                 />
                 <button
                   onClick={parsePaste}
@@ -1247,7 +1247,7 @@ function ServerModal({
                 value={computedUri}
                 readOnly
                 rows={4}
-                className="w-full resize-none rounded-lg border border-white/[0.10] bg-white/[0.02] px-3 py-2 pr-10 font-mono text-[11px] text-white/85 focus:outline-none"
+                className="w-full resize-none rounded-lg border border-white/[0.10] bg-white/[0.02] px-3 py-2 pr-10 font-mono text-[11px] text-white/85 focus:outline-hidden"
               />
               <button
                 onClick={copyUri}
@@ -1403,7 +1403,7 @@ function TextInput({
       disabled={disabled}
       placeholder={placeholder}
       className={cn(
-        "w-full rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 text-[12px] text-white placeholder:text-white/35 focus:border-accent-start/50 focus:bg-white/[0.06] focus:outline-none disabled:opacity-60",
+        "w-full rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 text-[12px] text-white placeholder:text-white/35 focus:border-accent-start/50 focus:bg-white/[0.06] focus:outline-hidden disabled:opacity-60",
         mono && "font-mono tabular-nums text-[11px]",
       )}
     />

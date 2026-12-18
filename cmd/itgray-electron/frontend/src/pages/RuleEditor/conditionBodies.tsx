@@ -117,7 +117,7 @@ export function ConditionBody({
 // ----- Shared input styling -----
 
 const ADD_INPUT_CLASSES =
-  "flex-1 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] text-white/90 outline-none transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]";
+  "flex-1 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] text-white/90 outline-hidden transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]";
 
 // ----- Domains -----
 
@@ -370,7 +370,7 @@ function PortsBody({ value, onChange }: { value: PortSpec[]; onChange: (next: Po
             onChange={(e) => setSingle(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } }}
             placeholder="443"
-            className="w-28 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] tabular-nums text-white/90 outline-none transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]"
+            className="w-28 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] tabular-nums text-white/90 outline-hidden transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]"
           />
         ) : (
           <>
@@ -381,7 +381,7 @@ function PortsBody({ value, onChange }: { value: PortSpec[]; onChange: (next: Po
               onChange={(e) => setFrom(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } }}
               placeholder="8000"
-              className="w-24 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] tabular-nums text-white/90 outline-none transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]"
+              className="w-24 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] tabular-nums text-white/90 outline-hidden transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]"
             />
             <span className="text-white/40">→</span>
             <input
@@ -391,7 +391,7 @@ function PortsBody({ value, onChange }: { value: PortSpec[]; onChange: (next: Po
               onChange={(e) => setTo(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } }}
               placeholder="9000"
-              className="w-24 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] tabular-nums text-white/90 outline-none transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]"
+              className="w-24 rounded-md border border-white/[0.08] bg-white/[0.02] px-2.5 py-1.5 text-[12.5px] tabular-nums text-white/90 outline-hidden transition-colors duration-200 placeholder:text-white/30 focus:border-sky-400/45 focus:bg-white/[0.04]"
             />
           </>
         )}

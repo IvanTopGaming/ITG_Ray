@@ -146,7 +146,7 @@ export function ServerPicker({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t("ruleEditor.server.search")}
-                className="w-full bg-transparent text-[12px] text-white outline-none placeholder:text-white/35"
+                className="w-full bg-transparent text-[12px] text-white outline-hidden placeholder:text-white/35"
               />
             </div>
             <div role="listbox" className="max-h-[260px] overflow-y-auto">

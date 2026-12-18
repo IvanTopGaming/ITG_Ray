@@ -123,7 +123,7 @@ export function ImportRulesModal({ open, initialLink, onClose }: Props) {
                   value={link}
                   onChange={(e) => setLink(e.target.value)}
                   placeholder={t("routing.importPlaceholder")}
-                  className="flex-1 rounded-md border border-white/10 bg-transparent px-2 py-1.5 text-[13px] outline-none focus:border-sky-400/40"
+                  className="flex-1 rounded-md border border-white/10 bg-transparent px-2 py-1.5 text-[13px] outline-hidden focus:border-sky-400/40"
                 />
                 <button
                   type="button"
