@@ -359,6 +359,16 @@ describe('Settings page', () => {
     delete (window as unknown as { itg?: object }).itg;
   });
 
+  it('shows the current TUN subnet as the default without overriding a saved subnet', async () => {
+    (SettingsService.Get as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      network: { defaultMode: 'tun', tunCidr: '10.99.0.1/30' },
+    });
+    await renderSettings();
+    await userEvent.click(screen.getByRole('button', { name: 'Advanced TUN parameters' }));
+    expect(screen.getByDisplayValue('10.99.0.1/30')).toHaveAttribute('placeholder', '198.18.0.1/30');
+    expect(screen.getByText(/Default 198\.18\.0\.1\/30/)).toBeInTheDocument();
+  });
+
   it('defaults the TUN stack to System and saves a new selection', async () => {
     await renderSettings();
     await userEvent.click(screen.getByRole('button', { name: 'Advanced TUN parameters' }));

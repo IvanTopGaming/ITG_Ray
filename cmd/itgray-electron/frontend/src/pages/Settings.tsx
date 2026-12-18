@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { motion, type Variants } from 'framer-motion';
-import { useSettings } from '@/lib/settings';
+import { DEFAULTS, useSettings } from '@/lib/settings';
 import { cn } from '@/lib/cn';
 import { Toggle } from '@/components/controls/Toggle';
 import { Segmented } from '@/components/controls/Segmented';
@@ -486,12 +486,12 @@ export function Settings() {
                       ] as const}
                     />
                   </SettingRow>
-                  <SettingRow label={t('settings.connection.interfaceCidr')} hint={t('settings.connection.interfaceCidrHint')}>
+                  <SettingRow label={t('settings.connection.interfaceCidr')} hint={t('settings.connection.interfaceCidrHint', { cidr: DEFAULTS.tunCidr })}>
                     <input
                       type="text"
                       value={s.tunCidr}
                       onChange={(e) => update({ tunCidr: e.target.value })}
-                      placeholder={t('settings.connection.interfaceCidrPlaceholder')}
+                      placeholder={DEFAULTS.tunCidr}
                       className="w-40 px-3 py-1.5 bg-white/[0.06] border border-white/[0.12] rounded-[10px] text-[13px] text-white placeholder:text-white/[0.30] outline-hidden transition-colors focus:border-white/[0.30] tabular-nums"
                     />
                   </SettingRow>

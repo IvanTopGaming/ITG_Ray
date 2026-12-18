@@ -674,9 +674,6 @@ describe('reconnectNeeded union & auto-clear', () => {
         },
       });
     });
-    // currentState.tunCidr is DEFAULTS.tunCidr ('198.18.0.1/15') which
-    // != snapshot '10.0.0.1/15', so the diff flips true and the toast
-    // is no longer suppressed.
     expect(result.current).toBe(true);
   });
 

@@ -92,7 +92,7 @@ export const DEFAULTS = {
   geoCustomURL: '',
   dnsMode: 'auto',
   dnsCustom: '',
-  tunCidr: '198.18.0.1/15',
+  tunCidr: '198.18.0.1/30',
   tunMtu: 1500,
   tunStack: 'system',
   killSwitchEnabled: true,
