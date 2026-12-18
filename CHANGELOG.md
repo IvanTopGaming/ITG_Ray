@@ -6,12 +6,43 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1-beta.1] - 2026-12-18
+
+**Update the helper along with the app.** The app and helper now use a
+session ID to keep delayed requests from stopping a newer connection.
+
+### Added
+- Open a subscription rule in Routing to inspect its conditions, action
+  and server. You can copy values and scroll long lists, even when the
+  group is disabled. The rule stays read-only.
+
 ### Changed
 - TUN now defaults to System, including for existing configurations without
   a stack selection. Choose System, Mixed or gVisor in Settings → Connection
   → Advanced TUN parameters. Reconnect to apply the change.
+- Server latency checks now run only when you request them. They measure
+  a direct TCP connection outside the tunnel. Servers you check can see
+  your real IP address.
+- The default TUN subnet is now `198.18.0.1/30` to keep it separate from
+  FakeIP addresses. The previous default migrates automatically.
 - Updated sing-box from 1.14.4 to 1.14.9, including a fix for dropped UDP
   packets during bursts. Xray remains at 26.11.9.
+
+### Fixed
+- The Windows helper creates the Wintun adapter before the tunnel starts
+  and releases it on disconnect or failed startup.
+- The TUN kill switch stays active after a core failure until you disconnect.
+  Cleanup preserves network settings changed outside the session.
+- Reconnecting waits for pending settings changes. A new TUN stack takes
+  effect on the next connection.
+- Interrupted subscription updates roll back servers, rules and subscription
+  details together.
+- The public IP display rejects HTTP errors and discards results from
+  previous sessions, even when you reconnect to the same server.
+
+### Security
+- Subscription redirects to a different host, port or scheme no longer
+  forward the device ID (HWID), device details or authorization headers.
 
 ## [0.2.0-beta.1] - 2026-11-12
 

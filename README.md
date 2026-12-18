@@ -24,14 +24,14 @@ Built on [sing-box](https://github.com/SagerNet/sing-box) and [Xray-core](https:
 | | |
 | --- | --- |
 | 🌐 **VLESS + subscriptions** | Add servers via `vless://` links or subscription URLs, with auto-refresh. |
-| 🛡️ **TUN mode** | System-wide tunneling through a virtual interface with FakeIP DNS. |
+| 🛡️ **TUN mode** | System-wide tunneling with FakeIP DNS. Choose System (default), Mixed or gVisor. |
 | 🧩 **System proxy mode** | Lighter alternative that just sets the OS proxy. |
 | 🧭 **Routing rules** | Drag-and-drop editor — domains, IPs, GeoIP/Geosite, apps → proxy / direct / block, or through a specific server. |
 | 🔀 **Routing modes** | Switch "By rules" / "All via proxy" / "All direct" instantly, from the app or the tray, without reconnecting. |
-| 📦 **Provider rules** | A subscription can ship its own routing rules; they stay below yours and only use that subscription's servers. |
+| 📦 **Provider rules** | Open a subscription rule to inspect its conditions and server. These read-only rules run after yours and can only use servers from the same subscription. |
 | 🔌 **Local inbounds** | SOCKS `127.0.0.1:1080` and HTTP `127.0.0.1:8888` stay reachable even in TUN. |
 | 📊 **Statistics** | Traffic by app, rule and route for today / 7 / 30 days, plus live connections with one-click rules. Only aggregates are stored. |
-| 🔎 **Observability** | Live core logs, latency probing, and notifications when the helper or the app needs an update. |
+| 🔎 **Observability** | Live core logs, manual TCP latency checks and update notifications. Direct checks reveal your real IP to the servers you check. |
 | 🗂️ **Tray control** | Connect, pick a server, switch mode and update subscriptions straight from the tray. |
 | 🔒 **Privilege-separated** | A root helper owns the tunnel; the GUI talks to it over a local API. |
 | 🌍 **Bilingual UI** | English and Russian. |
