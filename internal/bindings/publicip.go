@@ -14,7 +14,9 @@ import (
 
 	"golang.org/x/net/proxy"
 
+	"github.com/itg-team/itg-ray/internal/chainctl"
 	"github.com/itg-team/itg-ray/internal/hub"
+	"github.com/itg-team/itg-ray/internal/server"
 )
 
 // ErrNotConnected is returned by GetPublicIP when no chain is up; the
@@ -36,30 +38,43 @@ var (
 type publicIPCache struct {
 	mu        sync.Mutex
 	value     string
-	serverID  string
+	session   publicIPSession
 	expiresAt time.Time
 }
 
-// GetPublicIP returns the egress public IP (the IP an outside observer
-// sees the connection coming from). When status==connected and
-// mode==sysproxy, the request routes via the chainctl SOCKS5 listener;
-// in mode==tun the request goes direct (TUN intercepts it). Any other
-// status returns ErrNotConnected. Result cached for publicIPCacheTTL.
-func (a *AppService) GetPublicIP() (string, error) {
-	if a.d.Chain == nil {
-		return "", ErrNotConnected
+type publicIPSession struct {
+	serverID  string
+	sessionID string
+}
+
+func currentPublicIPSession(chain ChainStatuser) (publicIPSession, bool) {
+	if chain == nil {
+		return publicIPSession{}, false
 	}
-	st, srv, _ := a.d.Chain.Status()
-	if st != hub.StatusConnected {
-		return "", ErrNotConnected
+	var st hub.ChainStatus
+	var srv *server.Server
+	var info chainctl.SessionInfo
+	if controller, ok := chain.(interface {
+		SessionStatus() (hub.ChainStatus, *server.Server, chainctl.Mode, chainctl.SessionInfo)
+	}); ok {
+		st, srv, _, info = controller.SessionStatus()
+	} else {
+		st, srv, _ = chain.Status()
 	}
-	curID := ""
 	if srv != nil {
-		curID = srv.ID
+		info.ServerID = srv.ID
+	}
+	return publicIPSession{serverID: info.ServerID, sessionID: info.ID}, st == hub.StatusConnected
+}
+
+func (a *AppService) GetPublicIP() (string, error) {
+	session, connected := currentPublicIPSession(a.d.Chain)
+	if !connected {
+		return "", ErrNotConnected
 	}
 
 	a.ipCache.mu.Lock()
-	if a.ipCache.serverID == curID && !a.ipCache.expiresAt.IsZero() && time.Now().Before(a.ipCache.expiresAt) {
+	if session.sessionID != "" && a.ipCache.session == session && time.Now().Before(a.ipCache.expiresAt) {
 		v := a.ipCache.value
 		a.ipCache.mu.Unlock()
 		return v, nil
@@ -81,6 +96,9 @@ func (a *AppService) GetPublicIP() (string, error) {
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("public IP: HTTP %d", resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
 	if err != nil {
 		return "", err
@@ -91,10 +109,15 @@ func (a *AppService) GetPublicIP() (string, error) {
 	}
 
 	a.ipCache.mu.Lock()
-	a.ipCache.value = ip
-	a.ipCache.serverID = curID
-	a.ipCache.expiresAt = time.Now().Add(publicIPCacheTTL)
-	a.ipCache.mu.Unlock()
+	defer a.ipCache.mu.Unlock()
+	if current, ok := currentPublicIPSession(a.d.Chain); !ok || current != session {
+		return "", ErrNotConnected
+	}
+	if session.sessionID != "" {
+		a.ipCache.value = ip
+		a.ipCache.session = session
+		a.ipCache.expiresAt = time.Now().Add(publicIPCacheTTL)
+	}
 	return ip, nil
 }
 

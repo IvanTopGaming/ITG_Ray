@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/itg-team/itg-ray/internal/chainctl"
@@ -12,6 +13,19 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+type publicIPTestChain struct {
+	fakeChain
+	generation atomic.Int32
+}
+
+func newPublicIPTestChain() *publicIPTestChain {
+	return &publicIPTestChain{fakeChain: fakeChain{status: hub.StatusConnected, srv: &server.Server{ID: "srv-a"}, mode: chainctl.ModeTUN}}
+}
+
+func (c *publicIPTestChain) SessionStatus() (hub.ChainStatus, *server.Server, chainctl.Mode, chainctl.SessionInfo) {
+	return c.status, c.srv, c.mode, chainctl.SessionInfo{ID: fmt.Sprint(c.generation.Load()), ServerID: c.srv.ID}
+}
 
 func newAppWithChain(t *testing.T, chain ChainStatuser, xraySocksPort int) *AppService {
 	t.Helper()
@@ -124,26 +138,89 @@ func TestGetPublicIP_InvalidBody(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid response")
 }
 
-func TestGetPublicIP_CacheHit(t *testing.T) {
-	hits := 0
+func TestGetPublicIP_RejectsHTTPError(t *testing.T) {
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		_, _ = fmt.Fprintf(w, "198.51.100.%d", hits)
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, "203.0.113.1")
+			return
+		}
+		_, _ = fmt.Fprint(w, "203.0.113.2")
 	}))
 	defer srv.Close()
 	withPublicIPEndpoint(t, srv.URL)
-
 	withBarePublicIPClient(t)
-	app := newAppWithChain(t,
-		fakeChain{status: hub.StatusConnected, mode: chainctl.ModeTUN},
-		1081,
-	)
+	app := newAppWithChain(t, newPublicIPTestChain(), 1081)
+	ip, err := app.GetPublicIP()
+	require.ErrorContains(t, err, "503")
+	require.Empty(t, ip)
+	ip, err = app.GetPublicIP()
+	require.NoError(t, err)
+	require.Equal(t, "203.0.113.2", ip)
+}
+
+func TestGetPublicIP_SameServerReconnect(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "198.51.100.%d", hits.Add(1))
+	}))
+	defer srv.Close()
+	withPublicIPEndpoint(t, srv.URL)
+	withBarePublicIPClient(t)
+	chain := newPublicIPTestChain()
+	app := newAppWithChain(t, chain, 1081)
 	ip1, err := app.GetPublicIP()
 	require.NoError(t, err)
 	ip2, err := app.GetPublicIP()
 	require.NoError(t, err)
 	require.Equal(t, ip1, ip2)
-	require.Equal(t, 1, hits)
+	require.EqualValues(t, 1, hits.Load())
+
+	chain.generation.Add(1)
+	ip, err := app.GetPublicIP()
+	require.NoError(t, err)
+	require.Equal(t, "198.51.100.2", ip)
+}
+
+func TestGetPublicIP_RejectsLateReply(t *testing.T) {
+	chain := newPublicIPTestChain()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if chain.generation.CompareAndSwap(0, 1) {
+			_, _ = fmt.Fprint(w, "203.0.113.1")
+			return
+		}
+		_, _ = fmt.Fprint(w, "203.0.113.2")
+	}))
+	defer srv.Close()
+	withPublicIPEndpoint(t, srv.URL)
+	withBarePublicIPClient(t)
+	app := newAppWithChain(t, chain, 1081)
+	ip, err := app.GetPublicIP()
+	require.ErrorIs(t, err, ErrNotConnected)
+	require.Empty(t, ip)
+	ip, err = app.GetPublicIP()
+	require.NoError(t, err)
+	require.Equal(t, "203.0.113.2", ip)
+}
+
+func TestGetPublicIP_NoSessionIDBypassesCache(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "198.51.100.%d", hits.Add(1))
+	}))
+	defer srv.Close()
+	withPublicIPEndpoint(t, srv.URL)
+	withBarePublicIPClient(t)
+	chain := fakeChain{status: hub.StatusConnected, srv: &server.Server{ID: "srv-a"}}
+	for _, c := range []ChainStatuser{chain, snapshotSession{fakeChain: chain}} {
+		app := newAppWithChain(t, c, 1081)
+		first, err := app.GetPublicIP()
+		require.NoError(t, err)
+		next, err := app.GetPublicIP()
+		require.NoError(t, err)
+		require.NotEqual(t, first, next)
+	}
 }
 
 func TestGetPublicIP_CacheExpiry(t *testing.T) {
@@ -160,10 +237,7 @@ func TestGetPublicIP_CacheExpiry(t *testing.T) {
 	withPublicIPEndpoint(t, srv.URL)
 
 	withBarePublicIPClient(t)
-	app := newAppWithChain(t,
-		fakeChain{status: hub.StatusConnected, mode: chainctl.ModeTUN},
-		1081,
-	)
+	app := newAppWithChain(t, newPublicIPTestChain(), 1081)
 	ip1, err := app.GetPublicIP()
 	require.NoError(t, err)
 	ip2, err := app.GetPublicIP()
