@@ -2,10 +2,12 @@ package connectplan
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/itg-team/itg-ray/internal/core"
 	"github.com/itg-team/itg-ray/internal/datastore"
 	"github.com/itg-team/itg-ray/internal/geo"
+	"github.com/itg-team/itg-ray/internal/helper/protocol"
 	"github.com/itg-team/itg-ray/internal/routebind"
 	"github.com/itg-team/itg-ray/internal/rules"
 	"github.com/itg-team/itg-ray/internal/server"
@@ -296,6 +299,27 @@ func (b Builder) Prepare(ctx context.Context, requested *server.Server, mode cha
 	return plan, err
 }
 
+func probeTargets(servers []server.Server) (targets, domains []string) {
+	seen := make(map[string]bool)
+	for i := range servers {
+		vc := &servers[i].Vless
+		host := strings.ToLower(strings.TrimSuffix(vc.Address, "."))
+		if host == "" || len(host) > 253 || vc.Port == 0 {
+			continue
+		}
+		target := net.JoinHostPort(vc.Address, strconv.Itoa(int(vc.Port)))
+		if !seen[target] {
+			targets = append(targets, target)
+			seen[target] = true
+		}
+		if _, err := netip.ParseAddr(host); err != nil && !seen[host] && strings.Contains(host, ".") && !strings.HasSuffix(host, ".local") {
+			domains = append(domains, host)
+			seen[host] = true
+		}
+	}
+	return targets, domains
+}
+
 func (b Builder) build(ctx context.Context, srv *server.Server, mode chainctl.Mode, cfg *config.Config, servers []server.Server, model rules.Model, bindings map[string]routebind.Binding, result *chainctl.Plan) ([]byte, []byte, error) {
 	net := cfg.Network
 	if b.Lookup == nil {
@@ -410,8 +434,12 @@ func (b Builder) build(ctx context.Context, srv *server.Server, mode chainctl.Mo
 		x := &plan.xray[i]
 		preparePeer(x.Tag, &x.Server, &x.ServerIP)
 	}
+	transportDomains := sbInput.PeerDomains
 	switch mode {
 	case chainctl.ModeTUN:
+		if b.Clash {
+			result.ProbeTargets, sbInput.PeerDomains = probeTargets(servers)
+		}
 		sbInput.Mode = configgen.ModeTun
 		sbInput.FakeIP = true
 		sbInput.TunName = b.TunName
@@ -438,6 +466,21 @@ func (b Builder) build(ctx context.Context, srv *server.Server, mode chainctl.Mo
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("BuildXray: %w", err)
+	}
+	if len(result.ProbeTargets) > 0 {
+		const requestReserve = 16 << 10
+		targets, err := json.Marshal(result.ProbeTargets)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(sb)+len(xr)+len(targets)+requestReserve > protocol.MaxFrame {
+			result.ProbeTargets, _ = probeTargets([]server.Server{*srv})
+			sbInput.PeerDomains = transportDomains
+			sb, err = configgen.BuildSingbox(&sbInput)
+			if err != nil {
+				return nil, nil, fmt.Errorf("BuildSingbox: %w", err)
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

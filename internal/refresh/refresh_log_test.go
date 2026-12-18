@@ -27,7 +27,6 @@ func newLoggingTestDriver(t *testing.T) (*Driver, string) {
 		Subs:        st,
 		ServersPath: serversPath,
 		SyncFunc:    noopSync,
-		ProbeFunc:   noopProbe,
 	})
 	return d, "s1"
 }
@@ -56,7 +55,6 @@ func TestSyncOne_LoadFailure_LogsScopedError(t *testing.T) {
 		Subs:        st,
 		ServersPath: dir,
 		SyncFunc:    noopSync,
-		ProbeFunc:   noopProbe,
 	})
 
 	d.syncOne(context.Background(), subscription.Stored{ID: "s1", URL: "https://x.test"})
@@ -81,7 +79,6 @@ func TestDriver_Run_LogsScopedStartupSummary(t *testing.T) {
 		Subs:        st,
 		ServersPath: serversPath,
 		SyncFunc:    noopSync,
-		ProbeFunc:   noopProbe,
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -96,29 +93,5 @@ func TestDriver_Run_LogsScopedStartupSummary(t *testing.T) {
 	}
 	if !strings.Contains(out, "refresh started") {
 		t.Fatalf("expected \"refresh started\" summary, got: %q", out)
-	}
-}
-
-func TestProbeOnce_LogsScopedSummary(t *testing.T) {
-	buf := logtest.Capture(t)
-	dir := t.TempDir()
-	path := dir + "/servers.json"
-	if err := server.Save(path, []server.Server{mkServer("a", "a.test", 443)}); err != nil {
-		t.Fatal(err)
-	}
-	d := NewDriver(Config{
-		Subs:        &fakeStore{},
-		ServersPath: path,
-		ProbeFunc:   noopProbe,
-	})
-
-	d.probeOnce(context.Background())
-
-	out := buf.String()
-	if !strings.Contains(out, "[refresh]") {
-		t.Fatalf("refresh probe log not scoped: %q", out)
-	}
-	if !strings.Contains(out, "refresh probe done") {
-		t.Fatalf("expected renamed probe-done message, got: %q", out)
 	}
 }

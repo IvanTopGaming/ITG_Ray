@@ -79,6 +79,7 @@ type ServerStore interface {
 }
 
 type Plan struct {
+	ProbeTargets  []string
 	PeerDomains   map[string]string
 	Network       config.Network
 	KillSwitch    config.KillSwitch
@@ -669,6 +670,7 @@ func (c *Controller) bringUp(ctx context.Context, srv *server.Server, mode Mode,
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", net.SysProxy.HTTPPort)
 	dnsServers := ResolveDNS(net.DNS)
 	opts := SessionOptions{ServerID: srv.ID, AttemptID: attempt, Revision: plan.Revision, PeerDomains: plan.PeerDomains, AllowLAN: net.AllowLAN, KillSwitch: mode == ModeTUN && plan.KillSwitch.Enabled}
+	opts.ProbeTargets = plan.ProbeTargets
 
 	if err := ctx.Err(); err != nil {
 		return mode, config.Network{}, err

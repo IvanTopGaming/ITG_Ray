@@ -74,6 +74,11 @@ func transportInterface(ip netip.Addr) (string, any, error) {
 }
 
 type windowsGuard struct {
+	probeMu       sync.Mutex
+	pendingProbes []wf.RuleID
+	deleteRule    func(wf.RuleID) error
+	session       *wf.Session
+	sublayer      wf.SublayerID
 	active        bool
 	release       func() error
 	verifyActive  func() error
@@ -134,6 +139,8 @@ func openGuard(luid uint64, allowLAN bool, paths ...string) (*windowsGuard, erro
 	}
 	sublayer := wf.SublayerID(key)
 	guard := &windowsGuard{
+		deleteRule: s.DeleteRule,
+		session:    s, sublayer: sublayer,
 		release:       sync.OnceValue(s.Close),
 		verifyRemoval: func() error { return verifyGuardRemoval(sublayer) },
 	}
@@ -141,6 +148,9 @@ func openGuard(luid uint64, allowLAN bool, paths ...string) (*windowsGuard, erro
 		return guard, err
 	}
 	guard.verifyActive = func() error {
+		if err := guard.retryProbes(); err != nil {
+			return err
+		}
 		present, err := guardPresent(s, sublayer)
 		if err != nil {
 			return err

@@ -41,8 +41,9 @@ func bestTransport(routes []transportRoute, ip netip.Addr, current string) strin
 }
 
 type peerResolver struct {
-	client *http.Client
-	secret string
+	client   *http.Client
+	secret   string
+	strategy string
 }
 
 func (r peerResolver) lookup(ctx context.Context, host, kind string) ([]netip.Addr, error) {
@@ -239,20 +240,25 @@ func (p *peerMonitor) update(raw json.RawMessage, answers map[string][]netip.Add
 	return data, true, err
 }
 
-func (p *peerMonitor) run(ctx context.Context, a *StartChainArgs, updates chan<- json.RawMessage) {
+func newPeerResolver(a *StartChainArgs) peerResolver {
 	var sb struct {
+		DNS struct {
+			Strategy string `json:"strategy"`
+		} `json:"dns"`
 		Experimental struct {
 			API struct {
 				Secret string `json:"secret"`
 			} `json:"clash_api"`
 		} `json:"experimental"`
 	}
-	if json.Unmarshal(a.SingboxConfig, &sb) != nil {
-		return
-	}
+	_ = json.Unmarshal(a.SingboxConfig, &sb)
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	defer client.CloseIdleConnections()
-	resolver := peerResolver{client: client, secret: sb.Experimental.API.Secret}
+	return peerResolver{client: client, secret: sb.Experimental.API.Secret, strategy: sb.DNS.Strategy}
+}
+
+func (p *peerMonitor) run(ctx context.Context, a *StartChainArgs, updates chan<- json.RawMessage) {
+	resolver := newPeerResolver(a)
+	defer resolver.client.CloseIdleConnections()
 	stats := xrayapi.New(fmt.Sprintf("127.0.0.1:%d", configgen.XrayAPIPort))
 	defer func() { _ = stats.Close() }()
 	raw := a.XrayConfig

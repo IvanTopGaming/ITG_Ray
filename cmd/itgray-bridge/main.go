@@ -306,11 +306,12 @@ func main() {
 	}
 
 	serversSvc := bindings.NewServersService(bindings.ServersDeps{
-		ServerStore:  serverStore,
-		Hub:          h,
-		ActiveServer: chainCtrl,
-		SubStore:     subStore,
-		StoreLock:    storeLock,
+		HelperAddress: logHelperAddr,
+		ServerStore:   serverStore,
+		Hub:           h,
+		ActiveServer:  chainCtrl,
+		SubStore:      subStore,
+		StoreLock:     storeLock,
 	})
 
 	logPoller := logstream.NewPoller(logBuf, newLogReader(logHelperAddr))

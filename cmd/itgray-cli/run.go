@@ -84,7 +84,8 @@ func newRunCmd() *cobra.Command {
 			}
 			if useHelper {
 				return runHelper(ctx, plan.Singbox, plan.Xray, tunName, chainctl.SessionOptions{
-					ServerID: serverID, AllowLAN: plan.Network.AllowLAN, KillSwitch: plan.KillSwitch.Enabled, Revision: plan.Revision, PeerDomains: plan.PeerDomains,
+					ProbeTargets: plan.ProbeTargets,
+					ServerID:     serverID, AllowLAN: plan.Network.AllowLAN, KillSwitch: plan.KillSwitch.Enabled, Revision: plan.Revision, PeerDomains: plan.PeerDomains,
 				})
 			}
 			mgr := core.NewManager()

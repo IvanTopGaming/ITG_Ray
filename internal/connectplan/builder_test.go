@@ -2,7 +2,9 @@ package connectplan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/itg-team/itg-ray/internal/chainctl"
 	"github.com/itg-team/itg-ray/internal/config"
+	"github.com/itg-team/itg-ray/internal/helper/protocol"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/vless"
 	"github.com/sagernet/sing-box/include"
@@ -54,6 +57,28 @@ func TestPlanTUNStack(t *testing.T) {
 	})
 }
 
+func TestLargeProbeListDoesNotPreventTUNStartup(t *testing.T) {
+	dir := t.TempDir()
+	b := Builder{ConfigPath: filepath.Join(dir, "config.json"), DataDir: dir, TunName: "demo", XrayPort: DefaultXrayPort, Clash: true,
+		Lookup: func(context.Context, string) (string, error) { return "192.0.2.1", nil },
+	}
+	main := server.New(vless.Config{Address: "vpn.example", UUID: "00000000-0000-0000-0000-000000000001", Port: 443, Security: vless.SecurityTLS, Transport: vless.TransportTCP}, server.OriginManual, "")
+	servers := make([]server.Server, 0, 4001)
+	for i := range 4000 {
+		host := fmt.Sprintf("%d.%s.example", i, strings.Repeat(strings.Repeat("a", 50)+".", 3)+"node")
+		servers = append(servers, server.New(vless.Config{Address: host, Port: 443}, server.OriginManual, ""))
+	}
+	servers = append(servers, main)
+	require.NoError(t, server.Save(filepath.Join(dir, "servers.json"), servers))
+	plan, err := b.Prepare(t.Context(), &main, chainctl.ModeTUN)
+	require.NoError(t, err)
+	targets, err := json.Marshal(plan.ProbeTargets)
+	require.NoError(t, err)
+	require.Less(t, len(targets)+len(plan.Singbox)+len(plan.Xray), protocol.MaxFrame)
+	require.Contains(t, plan.ProbeTargets, "vpn.example:443")
+	require.Contains(t, string(plan.Singbox), "vpn.example")
+}
+
 func TestPlanUsesCustomDoTForBothPaths(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Defaults()
@@ -63,7 +88,8 @@ func TestPlanUsesCustomDoTForBothPaths(t *testing.T) {
 	}
 	require.NoError(t, config.Save(b.ConfigPath, cfg))
 	s := server.New(vless.Config{Address: "vpn.example", UUID: "00000000-0000-0000-0000-000000000001", Port: 443, Security: vless.SecurityTLS, Transport: vless.TransportTCP}, server.OriginManual, "")
-	require.NoError(t, server.Save(filepath.Join(dir, "servers.json"), []server.Server{s}))
+	other := server.New(vless.Config{Address: "spare.example", Port: 8443}, server.OriginManual, "")
+	require.NoError(t, server.Save(filepath.Join(dir, "servers.json"), []server.Server{s, other}))
 	for _, mode := range []chainctl.Mode{chainctl.ModeSysProxy, chainctl.ModeTUN} {
 		plan, err := b.Prepare(t.Context(), &s, mode)
 		require.NoError(t, err)
@@ -83,9 +109,14 @@ func TestPlanUsesCustomDoTForBothPaths(t *testing.T) {
 		require.Equal(t, map[string]string{"local": "direct", opt.DNS.Final: "proxy"}, seen)
 		if mode == chainctl.ModeTUN {
 			require.Equal(t, "vpn.example", plan.PeerDomains["proxy"])
+			require.Len(t, plan.PeerDomains, 1)
+			require.ElementsMatch(t, []string{"vpn.example:443", "spare.example:8443"}, plan.ProbeTargets)
+			require.Contains(t, string(plan.Singbox), "spare.example")
 			require.Contains(t, string(plan.Xray), "192.0.2.1")
 		} else {
+			require.NotContains(t, string(plan.Singbox), "spare.example")
 			require.Empty(t, plan.PeerDomains)
+			require.Empty(t, plan.ProbeTargets)
 			require.NotContains(t, string(plan.Xray), "192.0.2.1")
 		}
 	}

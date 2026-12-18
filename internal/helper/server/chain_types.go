@@ -16,12 +16,13 @@ var startToken = rand.Text()
 func newStartToken() string { return rand.Text() }
 
 type SessionOptions struct {
-	PeerDomains map[string]string `json:"peer_domains,omitempty"`
-	Revision    config.Revision   `json:"revision"`
-	AttemptID   string            `json:"-"`
-	ServerID    string            `json:"server_id,omitempty"`
-	KillSwitch  bool              `json:"kill_switch,omitempty"`
-	AllowLAN    bool              `json:"allow_lan,omitempty"`
+	ProbeTargets []string          `json:"probe_targets,omitempty"`
+	PeerDomains  map[string]string `json:"peer_domains,omitempty"`
+	Revision     config.Revision   `json:"revision"`
+	AttemptID    string            `json:"-"`
+	ServerID     string            `json:"server_id,omitempty"`
+	KillSwitch   bool              `json:"kill_switch,omitempty"`
+	AllowLAN     bool              `json:"allow_lan,omitempty"`
 }
 
 // StartChainArgs is the JSON payload of OpStartChain. Shared across

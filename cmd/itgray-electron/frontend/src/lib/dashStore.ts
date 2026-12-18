@@ -34,7 +34,7 @@ export type DashState = {
   lastError: { kind: string; message: string; at: number } | null;
   bootstrapped: boolean;
   routingMode: RoutingMode;
-  probeState: Map<string, "probing" | "ok" | "error">;
+  probeState: Map<string, "probing" | "ok" | "error" | "unavailable">;
 };
 
 const HISTORY_CAP = 60;
@@ -196,7 +196,6 @@ async function doBootstrap(): Promise<void> {
       bootstrapped: true,
     });
     if (nextStatus === "connected") void refreshRoutingMode();
-    maybeAutoProbe(servers);
     // Detached from bootstrap: auto-connect is best-effort and must never
     // take the snapshot down with it (connect failures land in lastError).
     void maybeAutoConnect(snap).catch(() => {});
@@ -329,10 +328,12 @@ function onSubSynced() {
 function onProbeResult(payload: any) {
   if (!payload || !Array.isArray(payload.results)) return;
   const latencyById = new Map<string, number>();
-  const probeUpdates = new Map<string, "ok" | "error">();
+  const probeUpdates = new Map<string, "ok" | "error" | "unavailable">();
   for (const r of payload.results) {
     if (!r || typeof r.id !== "string") continue;
-    if (r.error) {
+    if (r.unavailable) {
+      probeUpdates.set(r.id, "unavailable");
+    } else if (r.error) {
       probeUpdates.set(r.id, "error");
     } else if (typeof r.latencyMs === "number") {
       latencyById.set(r.id, r.latencyMs);
@@ -361,41 +362,6 @@ function registerEventHandlers() {
   EventsOn("servers:changed", onSubSynced);
   EventsOn("probe:result", onProbeResult);
   EventsOn("routing:mode", onRoutingMode);
-}
-
-// Servers the auto-probe has already swept this session, and whether a sweep
-// is currently running. Both are needed to keep maybeAutoProbe from looping:
-// TestLatency publishes servers:changed on completion, which re-bootstraps and
-// calls back in here.
-const autoProbedIds = new Set<string>();
-let autoProbeInFlight = false;
-
-// maybeAutoProbe fires a TestLatency batch when the snapshot contains servers
-// this session has not swept yet. Fire-and-forget; results arrive via the
-// probe:result handler above.
-//
-// "Unprobed" cannot be latencyMs === 0 alone: a server that is unreachable
-// stays at 0 no matter how often it is probed, so that condition holds
-// forever and every servers:changed the sweep itself triggers starts another
-// one. After a disconnect the previously-reachable servers stop answering,
-// each probe then burns the full timeout, and the overlapping sweeps are what
-// showed up as latency being measured furiously. Tracking which ids have been
-// swept makes each server cost exactly one automatic probe; refreshing a
-// stale reading is what the explicit probe buttons are for.
-function maybeAutoProbe(servers: hub.ServerView[]) {
-  if (servers.length === 0 || autoProbeInFlight) return;
-  const hasFreshTarget = servers.some((s) => s.latencyMs === 0 && !autoProbedIds.has(s.id));
-  if (!hasFreshTarget) return;
-  // TestLatency("") sweeps the whole list, so the whole list is now covered.
-  for (const s of servers) autoProbedIds.add(s.id);
-  autoProbeInFlight = true;
-  void TestLatency("")
-    .catch(() => {
-      /* probe failures are non-fatal; UI shows em-dash for unprobed servers */
-    })
-    .finally(() => {
-      autoProbeInFlight = false;
-    });
 }
 
 // maybeAutoConnect fires a one-shot connect to the last-used server at launch
@@ -672,8 +638,6 @@ export function __resetForTest(): void {
   connectInFlight = null;
   cancelInFlight = false;
   autoConnectDone = false;
-  autoProbedIds.clear();
-  autoProbeInFlight = false;
   registerEventHandlers();
 }
 

@@ -36,10 +36,11 @@ type ActiveServerProbe interface {
 // shared Load+Save adapter (defined in app.go); Hub is the in-process
 // pub-sub used to fan probe results out to the frontend.
 type ServersDeps struct {
-	ServerStore  ServerStore
-	Hub          *hub.Hub
-	ActiveServer ActiveServerProbe // used by Remove; may be nil in tests that don't exercise Remove
-	SubStore     SubStore
+	HelperAddress string
+	ServerStore   ServerStore
+	Hub           *hub.Hub
+	ActiveServer  ActiveServerProbe // used by Remove; may be nil in tests that don't exercise Remove
+	SubStore      SubStore
 
 	// StoreLock serializes read-modify-write cycles over the shared stores.
 	// main.go passes the same instance to SubsService so a subscription sync
@@ -128,7 +129,7 @@ func (s *ServersService) TestLatency(id string) error {
 }
 
 func (s *ServersService) TestLatencyContext(ctx context.Context, id string) error {
-	return s.testLatency(ctx, id, latency.TCPConnect)
+	return s.testLatency(ctx, id, latency.Manual(ctx, s.d.HelperAddress))
 }
 
 type latencyProbe func(context.Context, string, time.Duration) (time.Duration, error)
@@ -202,21 +203,25 @@ queue:
 			index[current[i].ID] = i
 		}
 		valid := results[:0]
+		changed := false
 		for j, idx := range targets {
 			prev := &list[idx]
 			i, ok := index[prev.ID]
 			if !ok || !current[i].SameEndpoint(prev) {
 				continue
 			}
-			current[i].LatencyMS = nil
 			r := results[j]
+			if r["unavailable"] != true {
+				changed = true
+				current[i].LatencyMS = nil
+			}
 			if ms, ok := r["latencyMs"].(int); ok && r["error"] == nil {
 				current[i].LatencyMS = &ms
 			}
 			valid = append(valid, r)
 		}
 		results = valid
-		if len(results) == 0 {
+		if !changed {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -256,6 +261,9 @@ func probeOne(ctx context.Context, t *server.Server, probe latencyProbe) map[str
 	addr := net.JoinHostPort(t.Vless.Address, strconv.Itoa(int(t.Vless.Port)))
 	elapsed, err := probe(ctx, addr, probeTimeout)
 	if err != nil {
+		if errors.Is(err, latency.ErrUnavailable) {
+			return map[string]any{"id": t.ID, "error": latency.ErrUnavailable.Error(), "unavailable": true}
+		}
 		return map[string]any{"id": t.ID, "latencyMs": 0, "error": err.Error()}
 	}
 	ms := max(int(elapsed.Milliseconds()), 1)

@@ -127,6 +127,8 @@
     "noMatches": "Nothing matches “{{query}}”.",
     "addServer": "Add server",
     "probeAll": "Probe all",
+    "directProbe": "Direct probes reveal your real IP to the servers you check.",
+    "probeUnavailable": "Direct check unavailable. Any displayed value is from an earlier check. Check the helper and reconnect TUN.",
     "manual": "Manual",
     "subscription": "subscription",
     "manualBadge": "manual",

@@ -12,9 +12,25 @@ import (
 	"github.com/itg-team/itg-ray/internal/helper/supervisor"
 	"github.com/itg-team/itg-ray/internal/helper/undo"
 	"github.com/stretchr/testify/require"
+	"inet.af/wf"
 )
 
 type failedCloseStats struct{ calls int }
+
+func TestGuardRetriesTemporaryProbeRuleRemoval(t *testing.T) {
+	calls := 0
+	g := windowsGuard{deleteRule: func(wf.RuleID) error {
+		calls++
+		if calls == 1 {
+			return errors.New("temporary WFP error")
+		}
+		return nil
+	}}
+	require.Error(t, g.removeProbe(wf.RuleID{}))
+	require.NoError(t, g.retryProbes())
+	require.NoError(t, g.retryProbes())
+	require.Equal(t, 2, calls)
+}
 
 func (f *failedCloseStats) Counters(context.Context) (uint64, uint64, error) { return 0, 0, nil }
 func (f *failedCloseStats) Close() error                                     { f.calls++; return errors.New("already closed") }

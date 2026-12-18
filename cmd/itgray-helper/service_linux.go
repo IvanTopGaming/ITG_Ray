@@ -53,6 +53,7 @@ func buildDispatcher() *server.Dispatcher {
 	d := server.NewDispatcher()
 	d.Register(protocol.OpServiceStatus, server.NewServiceStatusHandler(Version, time.Now()))
 	d.Register(protocol.OpStartChain, server.NewStartChainHandler())
+	d.Register(protocol.OpProbeLatency, server.ProbeLatency)
 	d.Register(protocol.OpStopChain, server.NewStopChainHandler())
 	d.Register(protocol.OpReadLogs, server.NewReadLogsHandler())
 	return d

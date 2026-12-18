@@ -61,7 +61,6 @@ func mkDriver(t *testing.T, st subscription.Store, serversPath string, syncFn Sy
 		Subs:        st,
 		ServersPath: serversPath,
 		SyncFunc:    syncFn,
-		ProbeFunc:   noopProbe,
 		Now:         func() time.Time { return time.Date(2026, 4, 26, 12, 0, 0, 0, time.UTC) },
 		Rand:        rand.New(rand.NewSource(1)), //nolint:gosec // deterministic test seed
 		Log:         slog.New(slog.NewTextHandler(testWriter{t}, nil)),
@@ -96,7 +95,8 @@ func TestSyncOne_IgnoresProviderNameFromReplacedURL(t *testing.T) {
 	if err := store.Save([]subscription.Stored{old}); err != nil {
 		t.Fatal(err)
 	}
-	d := mkDriver(t, store, writeSeedServers(t, dir, nil), func(_ context.Context, _ subscription.Subscription, existing []server.Server, _ time.Duration) ([]server.Server, subscription.SyncMeta, error) {
+	path := writeSeedServers(t, dir, nil)
+	d := mkDriver(t, store, path, func(_ context.Context, _ subscription.Subscription, existing []server.Server, _ time.Duration) ([]server.Server, subscription.SyncMeta, error) {
 		if err := store.Save([]subscription.Stored{current}); err != nil {
 			return nil, subscription.SyncMeta{}, err
 		}
@@ -110,7 +110,7 @@ func TestSyncOne_IgnoresProviderNameFromReplacedURL(t *testing.T) {
 	if stored[0].Name != current.Name || !stored[0].LastSyncAt.IsZero() {
 		t.Fatalf("outdated response changed current subscription: %+v", stored[0])
 	}
-	saved, err := server.Load(d.serversPath)
+	saved, err := server.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,6 @@ func TestRunSub_FirstTickWithinJitterWindow(t *testing.T) {
 		Subs:              st,
 		ServersPath:       t.TempDir() + "/servers.json",
 		SyncFunc:          syncFn,
-		ProbeFunc:         noopProbe,
 		FirstSubJitterMax: testJitterMax,
 		Rand:              rand.New(rand.NewSource(1)), //nolint:gosec // deterministic test seed
 		Log:               slog.New(slog.NewTextHandler(testWriter{t}, nil)),
@@ -321,7 +320,6 @@ func TestRunSub_ZeroIntervalUsesDriverDefault(t *testing.T) {
 		Subs:               st,
 		ServersPath:        t.TempDir() + "/servers.json",
 		SyncFunc:           syncFn,
-		ProbeFunc:          noopProbe,
 		DefaultSubInterval: 100 * time.Millisecond,
 		// Seed picked so Int63n(30s) yields ≈3ms — first tick fires almost
 		// immediately so the test can observe a 2nd tick within the deadline
@@ -357,7 +355,6 @@ func TestRunSub_CtxCancel_ExitsPromptly(t *testing.T) {
 		Subs:        st,
 		ServersPath: t.TempDir() + "/servers.json",
 		SyncFunc:    noopSync,
-		ProbeFunc:   noopProbe,
 		Rand:        rand.New(rand.NewSource(1)), //nolint:gosec // deterministic test seed
 		Log:         slog.New(slog.NewTextHandler(testWriter{t}, nil)),
 	})

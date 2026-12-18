@@ -11,12 +11,33 @@ import (
 	"time"
 
 	"github.com/itg-team/itg-ray/internal/hub"
+	"github.com/itg-team/itg-ray/internal/latency"
 	"github.com/itg-team/itg-ray/internal/server"
 	"github.com/itg-team/itg-ray/internal/subscription"
 	"github.com/itg-team/itg-ray/internal/vless"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestLatencyUnavailableKeepsLastMeasurement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "servers.json")
+	prev := 58
+	seedServers(t, path, []server.Server{{ID: "demo", Vless: vless.Config{Address: "vpn.example", Port: 443}, LatencyMS: &prev}})
+	h := hub.New()
+	defer h.Close()
+	svc := NewServersService(ServersDeps{ServerStore: fileServerStore{path: path}, Hub: h})
+	events := h.Subscribe(4)
+	err := svc.testLatency(t.Context(), "demo", func(context.Context, string, time.Duration) (time.Duration, error) {
+		return 0, fmt.Errorf("session changed: %w", latency.ErrUnavailable)
+	})
+	require.NoError(t, err)
+	rows, err := server.Load(path)
+	require.NoError(t, err)
+	require.Equal(t, &prev, rows[0].LatencyMS)
+	event := (<-events).Payload["results"].([]map[string]any)[0]
+	require.NotEmpty(t, event["error"])
+	require.Equal(t, true, event["unavailable"])
+}
 
 func TestLatencySweepBoundedAndAppliesOnlyCurrentEndpoints(t *testing.T) {
 	for _, cancelSweep := range []bool{false, true} {

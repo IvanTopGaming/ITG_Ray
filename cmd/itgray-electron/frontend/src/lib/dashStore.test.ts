@@ -317,7 +317,7 @@ describe("dashStore — servers:changed", () => {
 });
 
 describe("dashStore — probe:result", () => {
-  it("auto-fires TestLatency on bootstrap when servers have latencyMs=0", async () => {
+  it("leaves unmeasured servers alone on bootstrap", async () => {
     getSnapshotMock.mockResolvedValue({
       ...baseSnapshot,
       servers: [
@@ -326,7 +326,7 @@ describe("dashStore — probe:result", () => {
       ],
     });
     await __bootstrapForTest();
-    expect(testLatencyMock).toHaveBeenCalledWith("");
+    expect(testLatencyMock).not.toHaveBeenCalled();
   });
 
   it("does NOT fire TestLatency when every server is already probed", async () => {
@@ -341,18 +341,15 @@ describe("dashStore — probe:result", () => {
     expect(testLatencyMock).not.toHaveBeenCalled();
   });
 
-  // TestLatency publishes servers:changed when it finishes, which re-bootstraps
-  // and re-evaluates the auto-probe. A server that never answers keeps
-  // latencyMs at 0, so a condition based only on "is anything unprobed" fires
-  // again on every one of those events — an endless probe loop that gets worse
-  // after disconnect, when unreachable servers each burn the full probe
-  // timeout and sweeps start overlapping.
-  it("does not re-fire the auto-probe when a server stays unprobed", async () => {
+  it("does not repeat a manual check on servers:changed", async () => {
+    const { dashProbeOne } = await import("./dashStore");
     getSnapshotMock.mockResolvedValue({
       ...baseSnapshot,
       servers: [{ id: "a", name: "A", favorite: false, latencyMs: 0 }],
     });
     await __bootstrapForTest();
+    await dashProbeOne("a");
+    expect(testLatencyMock).toHaveBeenCalledWith("a");
     expect(testLatencyMock).toHaveBeenCalledTimes(1);
 
     // The sweep found nothing reachable, so the snapshot still reports 0.
@@ -364,13 +361,13 @@ describe("dashStore — probe:result", () => {
     expect(testLatencyMock).toHaveBeenCalledTimes(1);
   });
 
-  it("auto-probes servers that appear later without re-probing known ones", async () => {
+  it("does not measure new servers after subscription sync", async () => {
     getSnapshotMock.mockResolvedValue({
       ...baseSnapshot,
-      servers: [{ id: "a", name: "A", favorite: false, latencyMs: 0 }],
+      servers: [{ id: "a", name: "A", favorite: false, latencyMs: 20 }],
     });
     await __bootstrapForTest();
-    expect(testLatencyMock).toHaveBeenCalledTimes(1);
+    expect(testLatencyMock).not.toHaveBeenCalled();
 
     // A subscription sync brings in a server nobody has probed yet.
     getSnapshotMock.mockResolvedValue({
@@ -385,7 +382,8 @@ describe("dashStore — probe:result", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(testLatencyMock).toHaveBeenCalledTimes(2);
+    expect(getDashState().allServers).toHaveLength(2);
+    expect(testLatencyMock).not.toHaveBeenCalled();
   });
 
   it("patches latencyMs in allServers from probe:result payload", async () => {
@@ -863,6 +861,14 @@ describe("probeState", () => {
     testLatencyMock.mockRejectedValueOnce(new Error("nope"));
     await dashProbeOne("a");
     expect(getDashState().probeState.get("a")).toBe("error");
+  });
+
+  it("distinguishes a skipped measurement from an unreachable server", async () => {
+    await __bootstrapForTest();
+    eventHandlers["probe:result"]({
+      results: [{ id: "a", unavailable: true, error: "session changed" }],
+    });
+    expect(getDashState().probeState.get("a")).toBe("unavailable");
   });
 
   it("dashProbeAll sets error for every loaded id on rejection", async () => {

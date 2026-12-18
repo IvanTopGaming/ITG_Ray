@@ -35,3 +35,5 @@ func IsChainActive() bool { return false }
 func IsCleanupPending() bool { return false }
 
 func sessionStatus(*ServiceStatusResult, bool) {}
+
+func activeProbes(string) *probeSession { return nil }

@@ -75,6 +75,7 @@ export function Servers() {
   const dash = useDash();
   const { lastError } = useServers();
   const status = effectiveStatus(dash);
+  const directProbe = dash.mode === "tun" && status === "connected";
 
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<Sort>("name");
@@ -231,7 +232,7 @@ export function Servers() {
         >
           <div>
             <h1 className="text-[22px] font-semibold tracking-tight">{t("servers.title")}</h1>
-            <p className="mt-1 text-[13px] text-white/50">{t("servers.description")}</p>
+            {!directProbe && <p className="mt-1 text-[13px] text-white/50">{t("servers.description")}</p>}
           </div>
           <div className="flex items-center gap-2">
             <SearchInput value={search} onChange={setSearch} />
@@ -244,6 +245,9 @@ export function Servers() {
             <ProbeAllButton onClick={() => void dashProbeAll()} />
           </div>
         </motion.div>
+        {directProbe && (
+          <p className="-mt-2 text-[13px] text-white/70">{t("servers.directProbe")}</p>
+        )}
 
         {errorMessage && (
           <ErrorBanner
@@ -318,6 +322,7 @@ export function Servers() {
                         pending={server.id === desiredServerId && !active}
                         revertable={active && hasPending}
                         probing={dash.probeState.get(server.id) === "probing"}
+                        unavailable={dash.probeState.get(server.id) === "unavailable"}
                         isLast={idx === group.rows.length - 1}
                         onToggleFavorite={() => void toggleFavorite(server.id)}
                         onProbe={() => void dashProbeOne(server.id)}
@@ -518,6 +523,7 @@ function ServerRow({
   pending,
   revertable,
   probing,
+  unavailable,
   isLast,
   onToggleFavorite,
   onProbe,
@@ -529,6 +535,7 @@ function ServerRow({
   pending: boolean;
   revertable: boolean;
   probing: boolean;
+  unavailable: boolean;
   isLast: boolean;
   onToggleFavorite: () => void;
   onProbe: () => void;
@@ -662,10 +669,11 @@ function ServerRow({
         }}
         className={cn(
           "relative z-10 min-w-[64px] rounded px-2 py-0.5 text-right font-mono text-[11px] font-semibold tabular-nums transition-colors hover:bg-white/[0.06]",
-          probing ? "text-white/45" : pingColor,
+          probing || unavailable ? "text-white/45" : pingColor,
         )}
-        title={t("servers.reprobe")}
+        title={t(unavailable ? "servers.probeUnavailable" : "servers.reprobe")}
       >
+        {unavailable && "⚠ "}
         {probing ? t("servers.probing") : ping > 0 ? `${ping} ms` : "—"}
       </button>
 

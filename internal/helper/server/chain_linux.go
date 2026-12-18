@@ -67,6 +67,7 @@ var stopChildBestEffort = func(c *supervisor.Child, grace time.Duration) error {
 }
 
 type chainState struct {
+	probes      *probeSession
 	sessionID   string
 	serverID    string
 	options     SessionOptions
@@ -304,6 +305,7 @@ func NewStartChainHandler() Handler {
 				rollback()
 				return nil, err
 			}
+			state.probes = newProbeSession(&a, state.policy.probe)
 		}
 
 		// xray is up; create a lazy gRPC client to its StatsService. No dial
@@ -404,6 +406,7 @@ func stopActiveChainLocked() []string {
 func stopChainLocked(keepGuard bool) []string {
 	s := activeSess
 	s.stopping = true
+	s.probes.stop()
 	var errs []string
 
 	xrayErr, sbErr := stopChainCores(2*time.Second, asStopper(s.xray), asStopper(s.singbox))

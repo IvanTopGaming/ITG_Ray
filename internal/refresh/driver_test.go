@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/itg-team/itg-ray/internal/server"
@@ -28,13 +29,8 @@ func (f *fakeStore) UpdateMeta(_, _ string, _ time.Time, _, _ string, _ *subscri
 	return nil
 }
 
-// noopSync / noopProbe are placeholders for the skeleton tests; later tasks
-// add tests that drive these through fake versions with side-effects.
 func noopSync(_ context.Context, _ subscription.Subscription, existing []server.Server, _ time.Duration) ([]server.Server, subscription.SyncMeta, error) {
 	return existing, subscription.SyncMeta{Status: "ok", Message: "imported=0"}, nil
-}
-func noopProbe(_ context.Context, _ string, _ time.Duration) (time.Duration, error) {
-	return 0, nil
 }
 
 func newTestDriver(t *testing.T, st subscription.Store, serversPath string) *Driver {
@@ -43,7 +39,6 @@ func newTestDriver(t *testing.T, st subscription.Store, serversPath string) *Dri
 		Subs:        st,
 		ServersPath: serversPath,
 		SyncFunc:    noopSync,
-		ProbeFunc:   noopProbe,
 		Now:         time.Now,
 		Rand:        rand.New(rand.NewSource(1)), //nolint:gosec // deterministic test seed
 		Log:         slog.New(slog.NewTextHandler(testWriter{t}, nil)),
@@ -73,7 +68,26 @@ func TestDriver_Run_ReturnsOnContextCancel(t *testing.T) {
 	}
 }
 
-func TestDriver_Run_NoSubs_ProbesNothing_ReturnsCleanly(t *testing.T) {
+func TestDriverLeavesManualLatencyUntouched(t *testing.T) {
+	path := t.TempDir() + "/servers.json"
+	ms := 73
+	if err := server.Save(path, []server.Server{{ID: "demo", Name: "Demo", LatencyMS: &ms, Vless: vless.Config{Address: "127.0.0.1", Port: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 11*time.Minute)
+		defer cancel()
+		if err := NewDriver(Config{Subs: &fakeStore{}, ServersPath: path}).Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	})
+	rows, err := server.Load(path)
+	if err != nil || len(rows) != 1 || rows[0].LatencyMS == nil || *rows[0].LatencyMS != 73 {
+		t.Fatalf("manual latency changed during idle refresh: %v %v", rows, err)
+	}
+}
+
+func TestDriver_Run_NoSubs_ReturnsCleanly(t *testing.T) {
 	st := &fakeStore{}
 	d := newTestDriver(t, st, t.TempDir()+"/servers.json")
 
@@ -93,24 +107,15 @@ func TestNewDriver_AppliesDefaults(t *testing.T) {
 	if d.defaultSubInterval != 12*time.Hour {
 		t.Fatalf("defaultSubInterval=%v", d.defaultSubInterval)
 	}
-	if d.probeInterval != 5*time.Minute {
-		t.Fatalf("probeInterval=%v", d.probeInterval)
-	}
-	if d.probeTimeout != 5*time.Second {
-		t.Fatalf("probeTimeout=%v", d.probeTimeout)
-	}
-	if d.probeConcurrency != 16 {
-		t.Fatalf("probeConcurrency=%d", d.probeConcurrency)
-	}
 	if d.now == nil || d.rand == nil || d.log == nil {
 		t.Fatal("now/rand/log must default to non-nil")
 	}
-	if d.syncFunc == nil || d.probeFunc == nil {
-		t.Fatal("syncFunc/probeFunc must default to non-nil (subscription.Sync / latency.TCPConnect)")
+	if d.syncFunc == nil {
+		t.Fatal("missing default sync function")
 	}
 }
 
-func TestDriver_SyncAndProbe_RaceFree(t *testing.T) {
+func TestDriver_ConcurrentSync_RaceFree(t *testing.T) {
 	if testing.Short() {
 		t.Skip("race-stress test skipped under -short")
 	}
@@ -141,17 +146,12 @@ func TestDriver_SyncAndProbe_RaceFree(t *testing.T) {
 		}
 		return out, subscription.SyncMeta{Status: "ok", Message: fmt.Sprintf("imported=%d", n)}, nil
 	}
-	probeFn := func(_ context.Context, _ string, _ time.Duration) (time.Duration, error) {
-		return time.Duration(counter.Load()%30) * time.Millisecond, nil
-	}
 
 	d := NewDriver(Config{
 		Subs:               st,
 		ServersPath:        serversPath,
 		SyncFunc:           syncFn,
-		ProbeFunc:          probeFn,
 		DefaultSubInterval: 10 * time.Millisecond,
-		ProbeInterval:      15 * time.Millisecond,
 		FirstSubJitterMax:  1 * time.Millisecond,
 		Rand:               rand.New(rand.NewSource(7)), //nolint:gosec // deterministic test seed
 		Log:                slog.New(slog.NewTextHandler(testWriter{t}, nil)),

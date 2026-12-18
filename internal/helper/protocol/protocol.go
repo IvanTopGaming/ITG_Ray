@@ -12,6 +12,7 @@ type Op string
 const (
 	OpDnsRestore    Op = "DnsRestore"
 	OpDnsSet        Op = "DnsSet"
+	OpProbeLatency  Op = "ProbeLatency"
 	OpReadLogs      Op = "ReadLogs"
 	OpRouteAdd      Op = "RouteAdd"
 	OpRouteRemove   Op = "RouteRemove"
@@ -23,6 +24,15 @@ const (
 	OpTunCreate     Op = "TunCreate"
 	OpTunDestroy    Op = "TunDestroy"
 )
+
+type ProbeRequest struct {
+	SessionID string `json:"session_id"`
+	Address   string `json:"address"`
+}
+
+type ProbeResult struct {
+	ElapsedNS int64 `json:"elapsed_ns"`
+}
 
 // String returns the canonical name of the operation.
 func (o Op) String() string { return string(o) }

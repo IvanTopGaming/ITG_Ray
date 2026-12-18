@@ -45,6 +45,7 @@ func asStopper(c *supervisor.Child) coreStopper {
 }
 
 type chainState struct {
+	probes               *probeSession
 	sessionID            string
 	serverID             string
 	options              SessionOptions
@@ -284,6 +285,9 @@ func NewStartChainHandler() Handler {
 		}
 		s.xrayAPI = xrayapi.New(fmt.Sprintf("127.0.0.1:%d", configgen.XrayAPIPort))
 		s.connectedAt = time.Now().UnixMilli()
+		if a.Mode == "tun" {
+			s.probes = newProbeSession(&a, windowsProbe(s.tunLUID, s.guard))
+		}
 		tunLUID := s.tunLUID
 		watcher := coreWatch{args: a, sb: s.singbox, xr: &s.xray, exe: xrExe, dir: runtime.BasePath(),
 			active: func() bool { return activeSess == s && !s.stopping },
@@ -339,7 +343,14 @@ func stopActiveChainLocked() []string { return stopChainLocked(false) }
 func stopChainLocked(keepGuard bool) []string {
 	s := activeSess
 	s.stopping = true
+	s.probes.stop()
 	var errs []string
+	if keepGuard && s.guard != nil {
+		if err := s.guard.retryProbes(); err != nil {
+			s.guard.active = false
+			errs = append(errs, err.Error())
+		}
+	}
 	xrayErr, sbErr := stopChainCores(2*time.Second, asStopper(s.xray), asStopper(s.singbox))
 	if xrayErr != nil {
 		errs = append(errs, "xray.Stop: "+xrayErr.Error())

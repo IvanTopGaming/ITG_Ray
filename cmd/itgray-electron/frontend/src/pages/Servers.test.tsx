@@ -267,12 +267,29 @@ describe("Servers page", () => {
   it("Probe-all triggers dashProbeAll", async () => {
     useDashMock.mockReturnValue({
       ...baseDash,
+      status: "connected",
       allServers: [makeServer({ id: "m1" })],
     });
     const user = userEvent.setup();
     render(<Servers />);
+    expect(screen.getByText(/real IP/i)).toBeInTheDocument();
+    expect(dashProbeAllMock).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: /Probe all/i }));
     expect(dashProbeAllMock).toHaveBeenCalled();
+  });
+
+  it("marks the last latency as stale when a direct check is unavailable", async () => {
+    useDashMock.mockReturnValue({
+      ...baseDash,
+      allServers: [makeServer({ id: "m1", latencyMs: 42 })],
+      probeState: new Map([["m1", "unavailable"]]),
+    });
+    const user = userEvent.setup();
+    render(<Servers />);
+    const retry = screen.getByTitle(/Direct check unavailable/i);
+    expect(retry).toHaveTextContent("42 ms");
+    await user.click(retry);
+    expect(dashProbeOneMock).toHaveBeenCalledWith("m1");
   });
 
   it("Toggling favorite calls ToggleFavorite", async () => {

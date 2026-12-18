@@ -19,7 +19,6 @@ func mkRetryDriver(t *testing.T, st subscription.Store, serversPath string, sync
 		Subs:                 st,
 		ServersPath:          serversPath,
 		SyncFunc:             syncFn,
-		ProbeFunc:            noopProbe,
 		SubFetchRetryBackoff: fetchBackoff,
 		SubRetryBackoff:      schedBackoff,
 		Now:                  func() time.Time { return time.Date(2026, 4, 26, 12, 0, 0, 0, time.UTC) },
