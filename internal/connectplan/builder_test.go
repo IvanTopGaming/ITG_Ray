@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,29 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPlanTUNStack(t *testing.T) {
+	dir := t.TempDir()
+	b := Builder{ConfigPath: filepath.Join(dir, "config.json"), DataDir: dir, TunName: "demo", XrayPort: DefaultXrayPort}
+	s := server.New(vless.Config{Address: "192.0.2.1", UUID: "00000000-0000-0000-0000-000000000001", Port: 443, Security: vless.SecurityTLS, Transport: vless.TransportTCP}, server.OriginManual, "")
+	require.NoError(t, server.Save(filepath.Join(dir, "servers.json"), []server.Server{s}))
+	for _, tc := range []struct{ tun, want string }{
+		{`{"mtu":1400}`, "system"},
+		{`{"stack":"invalid"}`, "system"},
+		{`{"stack":"mixed"}`, "mixed"},
+		{`{"stack":"gvisor"}`, "gvisor"},
+	} {
+		t.Run(tc.tun, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(b.ConfigPath, []byte(`{"network":{"tun":`+tc.tun+`}}`), 0o600))
+			plan, err := b.Prepare(t.Context(), &s, chainctl.ModeTUN)
+			require.NoError(t, err)
+			var opt option.Options
+			require.NoError(t, opt.UnmarshalJSONContext(include.Context(t.Context()), plan.Singbox))
+			require.IsType(t, &option.TunInboundOptions{}, opt.Inbounds[0].Options)
+			require.Equal(t, tc.want, opt.Inbounds[0].Options.(*option.TunInboundOptions).Stack)
+		})
+	}
+}
 
 func TestPlanUsesCustomDoTForBothPaths(t *testing.T) {
 	dir := t.TempDir()

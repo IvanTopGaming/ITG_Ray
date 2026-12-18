@@ -138,6 +138,7 @@ func networkSettingsView(n config.Network) map[string]any {
 		"defaultMode": n.EffectiveMode(),
 		"tunCidr":     n.TUN.IPv4CIDR,
 		"tunMtu":      n.TUN.MTU,
+		"tunStack":    config.NormalizeTUNStack(n.TUN.Stack),
 		"tunName":     defaultTunName,
 		"socksPort":   n.SysProxy.SOCKSPort,
 		"httpPort":    n.SysProxy.HTTPPort,

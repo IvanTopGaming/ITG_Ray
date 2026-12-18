@@ -43,6 +43,10 @@ export function backendToFrontend(view: hub.SettingsView): Partial<Settings> {
   if (typeof view.network?.tunMtu === 'number') {
     patch.tunMtu = view.network.tunMtu;
   }
+  const stack = view.network?.tunStack;
+  if (stack === 'system' || stack === 'mixed' || stack === 'gvisor') {
+    patch.tunStack = stack;
+  }
   if (typeof view.network?.httpPort === 'number') {
     patch.httpPort = view.network.httpPort;
   }
@@ -166,6 +170,7 @@ export function frontendToBackend(
   }
   if (patch.tunCidr !== undefined) ensure('network').tunCidr = patch.tunCidr;
   if (patch.tunMtu !== undefined) ensure('network').tunMtu = patch.tunMtu;
+  if (patch.tunStack !== undefined) ensure('network').tunStack = patch.tunStack;
 
   // killswitch
   if (patch.killSwitchEnabled !== undefined) ensure('killswitch').enabled = patch.killSwitchEnabled;

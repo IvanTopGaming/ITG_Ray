@@ -364,6 +364,8 @@
       "ipv6PreferV6": "Сначала v6",
       "ipv6Disable": "Отключить",
       "advancedTun": "Дополнительные параметры TUN",
+      "tunStack": "Стек TUN",
+      "tunStackHint": "По умолчанию — System. В режиме Mixed за UDP отвечает gVisor, за TCP — System. Выбор вступит в силу при следующем подключении TUN.",
       "interfaceCidr": "CIDR интерфейса",
       "interfaceCidrHint": "IPv4-адрес и подсеть адаптера TUN. По умолчанию 198.18.0.1/15.",
       "interfaceCidrPlaceholder": "198.18.0.1/15",

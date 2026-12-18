@@ -475,6 +475,17 @@ export function Settings() {
             >
               <Reveal show={tunAdvancedOpen}>
                 <div className="mt-1 pl-3 border-l border-white/[0.08]">
+                  <SettingRow label={t('settings.connection.tunStack')} hint={t('settings.connection.tunStackHint')}>
+                    <Segmented
+                      value={s.tunStack}
+                      onChange={(v) => update({ tunStack: v })}
+                      options={[
+                        { value: 'system', label: 'System' },
+                        { value: 'mixed', label: 'Mixed' },
+                        { value: 'gvisor', label: 'gVisor' },
+                      ] as const}
+                    />
+                  </SettingRow>
                   <SettingRow label={t('settings.connection.interfaceCidr')} hint={t('settings.connection.interfaceCidrHint')}>
                     <input
                       type="text"

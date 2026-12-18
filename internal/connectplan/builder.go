@@ -412,6 +412,7 @@ func (b Builder) build(ctx context.Context, srv *server.Server, mode chainctl.Mo
 		sbInput.FakeIP = true
 		sbInput.TunName = b.TunName
 		sbInput.TunIPv4 = net.TUN.IPv4CIDR
+		sbInput.TunStack = net.TUN.Stack
 		sbInput.TunIPv6 = chainctl.TunIPv6OrDefault(net.TUN.IPv6CIDR)
 		sbInput.FakeIPv6Range = chainctl.FakeIPv6Range(net.IPv6Mode)
 		sbInput.MTU = chainctl.ClampMTU(net.TUN.MTU)

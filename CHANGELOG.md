@@ -4,6 +4,15 @@ All notable changes to ITG Ray are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- TUN now defaults to System, including for existing configurations without
+  a stack selection. Choose System, Mixed or gVisor in Settings → Connection
+  → Advanced TUN parameters. Reconnect to apply the change.
+- Updated sing-box from 1.14.4 to 1.14.9, including a fix for dropped UDP
+  packets during bursts. Xray remains at 26.11.9.
+
 ## [0.2.0-beta.1] - 2026-11-12
 
 Statistics, per-rule servers, an instant routing mode switch, a full tray

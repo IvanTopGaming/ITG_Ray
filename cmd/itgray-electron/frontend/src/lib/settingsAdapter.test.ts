@@ -109,6 +109,7 @@ describe('backendToFrontend > network', () => {
         defaultMode: 'sysproxy',
         tunCidr: '10.0.0.1/24',
         tunMtu: 1400,
+        tunStack: 'mixed',
         socksPort: 1080,
         httpPort: 8888,
         allowLan: true,
@@ -123,6 +124,7 @@ describe('backendToFrontend > network', () => {
     expect(patch.defaultMode).toBe('sysproxy');
     expect(patch.tunCidr).toBe('10.0.0.1/24');
     expect(patch.tunMtu).toBe(1400);
+    expect(patch).toMatchObject({ tunStack: 'mixed' });
     expect(patch.httpPort).toBe(8888);
     expect(patch.allowLan).toBe(true);
     expect(patch.ipv6Mode).toBe('disabled');

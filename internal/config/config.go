@@ -22,6 +22,18 @@ type TUN struct {
 	IPv4CIDR string `json:"ipv4_cidr"`
 	IPv6CIDR string `json:"ipv6_cidr"`
 	MTU      int    `json:"mtu"`
+	Stack    string `json:"stack"`
+}
+
+const DefaultTUNStack = "system"
+
+func NormalizeTUNStack(stack string) string {
+	switch stack {
+	case "mixed", "gvisor":
+		return stack
+	default:
+		return DefaultTUNStack
+	}
 }
 
 // SysProxy holds the System Proxy ports.
@@ -142,7 +154,7 @@ func defaults() Config {
 		General: General{Language: "en"},
 		Network: Network{
 			Mode:      "tun",
-			TUN:       TUN{IPv4CIDR: "198.18.0.1/30", IPv6CIDR: "fdfe:dcba:9876::1/126", MTU: 1500},
+			TUN:       TUN{IPv4CIDR: "198.18.0.1/30", IPv6CIDR: "fdfe:dcba:9876::1/126", MTU: 1500, Stack: DefaultTUNStack},
 			SysProxy:  SysProxy{HTTPPort: 8888, SOCKSPort: 1080},
 			AllowLAN:  false,
 			IPv6Mode:  "prefer-v4",
@@ -186,6 +198,7 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return Config{}, err
 	}
+	c.Network.TUN.Stack = NormalizeTUNStack(c.Network.TUN.Stack)
 	if c.Network.TUN.IPv4CIDR == "198.18.0.1/15" {
 		c.Network.TUN.IPv4CIDR = defaults().Network.TUN.IPv4CIDR
 	}

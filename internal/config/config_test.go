@@ -15,6 +15,7 @@ func TestConfig_LoadDefaults(t *testing.T) {
 	require.True(t, c.KillSwitch.Enabled)
 	require.Equal(t, "tun", c.Network.Mode)
 	require.Equal(t, 1500, c.Network.TUN.MTU)
+	require.Equal(t, "system", c.Network.TUN.Stack)
 }
 
 func TestDefaults_GeoSource(t *testing.T) {

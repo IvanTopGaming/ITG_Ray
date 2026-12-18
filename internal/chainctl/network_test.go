@@ -124,7 +124,7 @@ func TestNetworkSettingsView_AllKeys(t *testing.T) {
 	expire := []string{"1.1.1.1", "8.8.8.8"}
 	n := config.Network{
 		Mode:     "tun",
-		TUN:      config.TUN{IPv4CIDR: "10.99.0.1/24", MTU: 1400},
+		TUN:      config.TUN{IPv4CIDR: "10.99.0.1/24", MTU: 1400, Stack: "mixed"},
 		SysProxy: config.SysProxy{HTTPPort: 8889, SOCKSPort: 1090},
 		AllowLAN: true,
 		IPv6Mode: "prefer-v6",
@@ -135,6 +135,7 @@ func TestNetworkSettingsView_AllKeys(t *testing.T) {
 	require.Equal(t, "tun", view["defaultMode"])
 	require.Equal(t, "10.99.0.1/24", view["tunCidr"])
 	require.Equal(t, 1400, view["tunMtu"])
+	require.Equal(t, "mixed", view["tunStack"])
 	require.Equal(t, "ITGRay-TUN", view["tunName"])
 	require.Equal(t, 1090, view["socksPort"])
 	require.Equal(t, 8889, view["httpPort"])
@@ -153,5 +154,6 @@ func TestNetworkSettingsView_AllKeys(t *testing.T) {
 func TestNetworkSettingsView_NormalizesLegacyAutoMode(t *testing.T) {
 	n := config.Network{Mode: "auto"} // pre-Tier-2a legacy on-disk shape
 	view := networkSettingsView(n)
+	require.Equal(t, "system", view["tunStack"])
 	require.Equal(t, "tun", view["defaultMode"], "auto must normalize to tun")
 }

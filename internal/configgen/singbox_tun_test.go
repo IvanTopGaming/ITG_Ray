@@ -26,6 +26,7 @@ func TestBuildSingbox_TunMode(t *testing.T) {
 	require.Len(t, inbounds, 1)
 	in0 := inbounds[0].(map[string]any)
 	require.Equal(t, "tun", in0["type"])
+	require.Equal(t, "system", in0["stack"])
 	require.Equal(t, "ITGRay-TUN", in0["interface_name"])
 	require.Equal(t, true, in0["auto_route"])
 	addr := in0["address"].([]any)

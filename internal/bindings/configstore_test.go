@@ -252,6 +252,19 @@ func TestUpdateSection_NetworkPortCollisionAgainstExisting(t *testing.T) {
 	require.Contains(t, err.Error(), "must differ")
 }
 
+func TestSettingsTUNStack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	store := NewConfigStore(path, "test", "test")
+	for _, stack := range []string{"mixed", "gvisor", "system"} {
+		view, err := store.UpdateSection("network", map[string]any{"tunStack": stack})
+		require.NoError(t, err)
+		loaded, err := store.View()
+		require.NoError(t, err)
+		require.Equal(t, stack, view.Network.TunStack)
+		require.Equal(t, stack, loaded.Network.TunStack)
+	}
+}
+
 func TestSettingsPatchRejectsInvalidValuesAtomically(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	store := NewConfigStore(path, "test", "test")
@@ -265,6 +278,7 @@ func TestSettingsPatchRejectsInvalidValuesAtomically(t *testing.T) {
 	before, err := os.ReadFile(path)
 	require.NoError(t, err)
 	for _, patch := range []map[string]any{
+		{"tunStack": ""}, {"tunStack": "auto"}, {"tunStack": true},
 		{"defaultMode": "bad"}, {"allowLan": false, "unknown": true}, {"tunMtu": 1500.1}, {"socksPort": 0.0},
 		{"allowLan": "false"}, {"ipv6Mode": "none"}, {"tunCidr": "198.19.0.1/24"}, {"geoPreset": "bogus"},
 		{"dnsServers": []any{"192.0.2.1", "192.0.2.2"}}, {"dnsServers": []any{"https://demo.example"}},

@@ -112,6 +112,7 @@ export interface NetworkSettings {
   defaultMode: string;
   tunCidr: string;
   tunMtu: number;
+  tunStack: string;
   tunName: string;
   socksPort: number;
   httpPort: number;

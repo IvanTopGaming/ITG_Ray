@@ -48,6 +48,7 @@ type SingboxInput struct {
 	SocksInboundPort int
 	HTTPInboundPort  int
 	TunName          string
+	TunStack         string
 	TunIPv4          string
 	MTU              int // Tier 2b: TUN interface MTU; 0 → OS default
 	XraySOCKSHost    string
@@ -470,6 +471,7 @@ func BuildSingbox(in *SingboxInput) ([]byte, error) {
 			"type":           "tun",
 			"tag":            "in-tun",
 			"interface_name": in.TunName,
+			"stack":          config.NormalizeTUNStack(in.TunStack),
 			"address":        address,
 			"auto_route":     true,
 			"strict_route":   false,

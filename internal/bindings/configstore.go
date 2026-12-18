@@ -97,6 +97,7 @@ func (s *ConfigStore) toView(c *config.Config) hub.SettingsView {
 			DefaultMode: mode,
 			TunCIDR:     c.Network.TUN.IPv4CIDR,
 			TunMtu:      c.Network.TUN.MTU,
+			TunStack:    c.Network.TUN.Stack,
 			TunName:     "ITGRay-TUN",
 			SocksPort:   c.Network.SysProxy.SOCKSPort,
 			HttpPort:    c.Network.SysProxy.HTTPPort,
@@ -149,7 +150,7 @@ func (s *ConfigStore) toView(c *config.Config) hub.SettingsView {
 
 var patchFields = map[string]map[string]string{
 	"general":       {"language": "string", "autostart": "bool", "startMinimized": "bool", "autoConnect": "bool"},
-	"network":       {"defaultMode": "string", "tunCidr": "string", "tunMtu": "mtu", "socksPort": "port", "httpPort": "port", "allowLan": "bool", "ipv6Mode": "string", "geoPreset": "string", "geoCustomURL": "string", "dnsMode": "string", "dnsServers": "servers"},
+	"network":       {"defaultMode": "string", "tunCidr": "string", "tunMtu": "mtu", "tunStack": "string", "socksPort": "port", "httpPort": "port", "allowLan": "bool", "ipv6Mode": "string", "geoPreset": "string", "geoCustomURL": "string", "dnsMode": "string", "dnsServers": "servers"},
 	"killswitch":    {"enabled": "bool", "alwaysOn": "bool"},
 	"subscriptions": {"defaultUpdateInterval": "seconds", "userAgent": "string", "hwidEnabled": "bool", "sendDeviceOS": "bool", "sendOSVersion": "bool", "sendDeviceModel": "bool"},
 	"notifications": {"onConnected": "bool", "onDisconnected": "bool", "quotaLow": "bool", "onSubSynced": "bool", "sound": "bool"},
@@ -284,6 +285,9 @@ func validateNetwork(n *config.Network) error {
 	if n.EffectiveMode() != "tun" && n.Mode != "sysproxy" {
 		return errors.New("unknown network mode")
 	}
+	if n.TUN.Stack != config.NormalizeTUNStack(n.TUN.Stack) {
+		return errors.New("unknown TUN stack")
+	}
 	switch n.IPv6Mode {
 	case "prefer-v4", "prefer-v6", "disabled":
 	default:
@@ -334,6 +338,9 @@ func applyNetwork(n *config.Network, p map[string]any) {
 	}
 	if v, ok := p["tunCidr"].(string); ok {
 		n.TUN.IPv4CIDR = v
+	}
+	if v, ok := p["tunStack"].(string); ok {
+		n.TUN.Stack = v
 	}
 	if v, ok := p["tunMtu"].(float64); ok {
 		if mtu := int(v); mtu >= 576 && mtu <= 9000 {

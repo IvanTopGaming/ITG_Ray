@@ -432,6 +432,23 @@ describe('reconnect snapshot', () => {
     dns: { mode: 'auto' },
   };
 
+  it('only prompts for a TUN stack change on a TUN connection', () => {
+    const network = { ...serverDimNetwork, tunStack: 'mixed' };
+    snapshotFromConnectedPayload({ mode: 'tun', network });
+    const toast = renderHook(() => useReconnectNeeded());
+    expect(toast.result.current).toBe(true);
+    act(() => snapshotFromConnectedPayload({ mode: 'sysproxy', network }));
+    expect(toast.result.current).toBe(false);
+    act(() => snapshotFromConnectedPayload({ mode: 'tun', network: serverDimNetwork }));
+    expect(toast.result.current).toBe(false);
+  });
+
+  it('restores a non-default TUN stack on bootstrap', () => {
+    const network = { ...serverDimNetwork, tunStack: 'gvisor' };
+    seedConnectSnapshotFromSnapshot({ status: 'connected', mode: 'tun', settings: { network } });
+    expect(getConnectSnapshot()?.network).toMatchObject({ tunStack: 'gvisor' });
+  });
+
   it('setDesiredServer arms the toast when it differs from the connected server', () => {
     snapshotFromConnectedPayload({ serverId: 'A', mode: 'tun', network: serverDimNetwork });
     setDesiredServer('B');

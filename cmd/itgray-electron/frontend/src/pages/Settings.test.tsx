@@ -303,7 +303,7 @@ const renderSettings = async () => {
   return utils;
 };
 
-describe('Settings — Subscription Identity', () => {
+describe('Settings page', () => {
   beforeEach(() => {
     (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver =
       MockIntersectionObserver as unknown as typeof IntersectionObserver;
@@ -357,6 +357,16 @@ describe('Settings — Subscription Identity', () => {
     __resetForTests();
     delete (window as unknown as { go?: object }).go;
     delete (window as unknown as { itg?: object }).itg;
+  });
+
+  it('defaults the TUN stack to System and saves a new selection', async () => {
+    await renderSettings();
+    await userEvent.click(screen.getByRole('button', { name: 'Advanced TUN parameters' }));
+    expect(screen.getByRole('button', { name: 'System', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Mixed', pressed: false })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'gVisor' }));
+    expect(screen.getByRole('button', { name: 'gVisor', pressed: true })).toBeInTheDocument();
+    await waitFor(() => expect(SettingsService.Update).toHaveBeenCalledWith('network', { tunStack: 'gvisor' }));
   });
 
   it('renders all 5 identity controls', async () => {

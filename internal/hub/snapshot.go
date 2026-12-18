@@ -84,12 +84,13 @@ type NetworkSettings struct {
 	DefaultMode string            `json:"defaultMode"` // "tun" | "sysproxy"
 	TunCIDR     string            `json:"tunCidr"`     // "198.18.0.1/15"
 	TunMtu      int               `json:"tunMtu"`      // TUN interface MTU
-	TunName     string            `json:"tunName"`     // "ITGRay-TUN"
-	SocksPort   int               `json:"socksPort"`   // sysproxy mode local port
-	HttpPort    int               `json:"httpPort"`    // sysproxy mode local HTTP port
-	AllowLAN    bool              `json:"allowLan"`    // expose proxy to LAN
-	IPv6Mode    string            `json:"ipv6Mode"`    // "prefer-v4" | "prefer-v6" | "disabled"
-	GeoSource   GeoSourceSettings `json:"geoSource"`   // rule-set repository selection
+	TunStack    string            `json:"tunStack"`
+	TunName     string            `json:"tunName"`   // "ITGRay-TUN"
+	SocksPort   int               `json:"socksPort"` // sysproxy mode local port
+	HttpPort    int               `json:"httpPort"`  // sysproxy mode local HTTP port
+	AllowLAN    bool              `json:"allowLan"`  // expose proxy to LAN
+	IPv6Mode    string            `json:"ipv6Mode"`  // "prefer-v4" | "prefer-v6" | "disabled"
+	GeoSource   GeoSourceSettings `json:"geoSource"` // rule-set repository selection
 	DNS         DNSSettings       `json:"dns"`
 }
 

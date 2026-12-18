@@ -14,6 +14,7 @@ export type NetworkMode = 'tun' | 'sysproxy';
 export type DnsMode = 'auto' | 'custom';
 export type LogLevel = 'error' | 'info' | 'debug' | 'trace';
 export type Ipv6Mode = 'prefer-v4' | 'prefer-v6' | 'disabled';
+export type TunStack = 'system' | 'mixed' | 'gvisor';
 export type GeoPreset = 'runetfreedom' | 'sagernet' | 'custom';
 
 // NetworkSnapshot captures the network-section values the runtime ACTUALLY
@@ -27,6 +28,7 @@ export type NetworkSnapshot = {
   network: {
     tunCidr: string;
     tunMtu: number;
+    tunStack: TunStack;
     socksPort: number;
     httpPort: number;
     allowLan: boolean;
@@ -55,6 +57,7 @@ export type Settings = {
   dnsCustom: string;
   tunCidr: string;
   tunMtu: number;
+  tunStack: TunStack;
   // killswitch
   killSwitchEnabled: boolean;
   killSwitchAlwaysOn: boolean;
@@ -91,6 +94,7 @@ export const DEFAULTS = {
   dnsCustom: '',
   tunCidr: '198.18.0.1/15',
   tunMtu: 1500,
+  tunStack: 'system',
   killSwitchEnabled: true,
   killSwitchAlwaysOn: false,
   defaultUpdateInterval: 3600,
@@ -218,18 +222,21 @@ function ensureEventsRegistered(): void {
 //  Reconnect snapshot (vpn:status connected payload)
 // ──────────────────────────────────────────────────────────────────────
 
+type ConnectedNetwork = {
+  tunCidr?: string;
+  tunMtu?: number;
+  tunStack?: string;
+  socksPort?: number;
+  httpPort?: number;
+  allowLan?: boolean;
+  ipv6Mode?: string;
+  dns?: { mode?: string; servers?: string[] };
+};
+
 export function snapshotFromConnectedPayload(payload: {
   serverId?: string;
   mode?: string;
-  network?: {
-    tunCidr?: string;
-    tunMtu?: number;
-    socksPort?: number;
-    httpPort?: number;
-    allowLan?: boolean;
-    ipv6Mode?: string;
-    dns?: { mode?: string; servers?: string[] };
-  };
+  network?: ConnectedNetwork;
 }): void {
   if (!payload?.network) return;
   const n = payload.network;
@@ -243,6 +250,7 @@ export function snapshotFromConnectedPayload(payload: {
     network: {
       tunCidr: n.tunCidr ?? '',
       tunMtu: n.tunMtu ?? 0,
+      tunStack: n.tunStack === 'mixed' || n.tunStack === 'gvisor' ? n.tunStack : DEFAULTS.tunStack,
       socksPort: n.socksPort ?? 0,
       httpPort: n.httpPort ?? 0,
       allowLan: n.allowLan ?? false,
@@ -286,17 +294,7 @@ export function seedConnectSnapshotFromSnapshot(snap: {
   status?: string;
   currentServer?: { id?: string } | null;
   mode?: string;
-  settings?: {
-    network?: {
-      tunCidr?: string;
-      tunMtu?: number;
-      socksPort?: number;
-      httpPort?: number;
-      allowLan?: boolean;
-      ipv6Mode?: string;
-      dns?: { mode?: string; servers?: string[] };
-    };
-  };
+  settings?: { network?: ConnectedNetwork };
 }): void {
   if (snap.status !== 'connected') return;
   if (lastConnectSnapshot !== null) return;
@@ -305,15 +303,7 @@ export function seedConnectSnapshotFromSnapshot(snap: {
   snapshotFromConnectedPayload({
     serverId: snap.currentServer?.id,
     mode: snap.mode,
-    network: {
-      tunCidr: net.tunCidr,
-      tunMtu: net.tunMtu,
-      socksPort: net.socksPort,
-      httpPort: net.httpPort,
-      allowLan: net.allowLan,
-      ipv6Mode: net.ipv6Mode,
-      dns: { mode: net.dns?.mode, servers: net.dns?.servers },
-    },
+    network: net,
   });
 }
 
@@ -356,6 +346,7 @@ function networkDiffersFromSnapshot(): boolean {
   return (
     s.tunCidr !== snap.tunCidr ||
     s.tunMtu !== snap.tunMtu ||
+    (lastConnectSnapshot.mode === 'tun' && s.tunStack !== snap.tunStack) ||
     s.socksPort !== snap.socksPort ||
     s.httpPort !== snap.httpPort ||
     s.allowLan !== snap.allowLan ||
