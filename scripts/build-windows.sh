@@ -5,7 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
-package_version="${VERSION:-}"
+package_version="${VERSION:-$(node -p 'require(process.argv[1]).version' "$ROOT/cmd/itgray-electron/package.json")}"
+package_version="${package_version#v}"
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 LDFLAGS="-s -w -X main.Version=$VERSION"
 
@@ -81,14 +82,9 @@ echo ">> building Electron bundle (main + preload + frontend)"
 ( cd "$ROOT/cmd/itgray-electron" && npm run build:main && npm run build:preload && npm run build:frontend )
 
 echo ">> running electron-builder for Windows NSIS"
-( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --win ${package_version:+--config.extraMetadata.version="${package_version#v}"} )
+( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --win --config.extraMetadata.version="$package_version" )
 
-INSTALLER=$(ls "$ROOT/cmd/itgray-electron/dist-installer/ITGRay-Setup-"*.exe 2>/dev/null | head -1)
-if [[ -n "$INSTALLER" && -f "$INSTALLER" ]]; then
-    echo ">> copying installer to dist/"
-    cp "$INSTALLER" "$OUT/"
-    echo "==> Electron installer:"
-    ls -la "$OUT/ITGRay-Setup-"*.exe
-else
-    echo "warning: NSIS installer not found in dist-installer/" >&2
-fi
+INSTALLER="ITGRay-Setup-$package_version.exe"
+echo ">> copying installer to dist/"
+cp "$ROOT/cmd/itgray-electron/dist-installer/$INSTALLER" "$OUT/"
+ls -la "$OUT/$INSTALLER"

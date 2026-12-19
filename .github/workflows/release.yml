@@ -52,6 +52,11 @@ jobs:
         run: |
           npm --prefix cmd/itgray-electron ci
           npm --prefix cmd/itgray-electron/frontend ci
+      - name: validate package version
+        working-directory: cmd/itgray-electron
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: node -e 'if (!require("semver").valid(process.env.VERSION)) throw new Error("Invalid package version")'
       - name: build linux (binaries + AppImage)
         env:
           VERSION: v${{ steps.ver.outputs.version }}
@@ -73,9 +78,11 @@ jobs:
             grep -Fx $'\tbuild\tvcs.modified=false' <<< "$metadata"
           done
       - name: collect artifacts + checksums
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           mkdir -p out
-          cp dist/ITGRay-*.AppImage dist/ITGRay-*-linux-x64.tar.gz dist/ITGRay-Setup-*.exe out/
+          cp "dist/ITGRay-$VERSION.AppImage" "dist/ITGRay-$VERSION-linux-x64.tar.gz" "dist/ITGRay-Setup-$VERSION.exe" out/
           (cd out && sha256sum * > sha256sums.txt && cat sha256sums.txt)
       - uses: actions/upload-artifact@v7.0.2
         with:

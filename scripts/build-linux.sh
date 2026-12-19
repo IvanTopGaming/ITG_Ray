@@ -5,7 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
-package_version="${VERSION:-}"
+package_version="${VERSION:-$(node -p 'require(process.argv[1]).version' "$ROOT/cmd/itgray-electron/package.json")}"
+package_version="${package_version#v}"
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 LDFLAGS="-s -w -X main.Version=$VERSION"
 
@@ -53,15 +54,10 @@ echo ">> building Electron bundle (main + preload + frontend)"
 ( cd "$ROOT/cmd/itgray-electron" && npm run build:main && npm run build:preload && npm run build:frontend )
 
 echo ">> running electron-builder for Linux AppImage"
-( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --linux ${package_version:+--config.extraMetadata.version="${package_version#v}"} )
+( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --linux --config.extraMetadata.version="$package_version" )
 
-APPIMAGE=$(ls "$ROOT/cmd/itgray-electron/dist-installer/ITGRay-"*.AppImage 2>/dev/null | head -1)
-if [[ -n "$APPIMAGE" && -f "$APPIMAGE" ]]; then
-    echo ">> copying AppImage to dist/"
-    cp "$APPIMAGE" "$OUT/"
-    chmod +x "$OUT/$(basename "$APPIMAGE")"
-    echo "==> Electron AppImage:"
-    ls -la "$OUT/ITGRay-"*.AppImage
-else
-    echo "warning: AppImage not found in dist-installer/" >&2
-fi
+APPIMAGE="ITGRay-$package_version.AppImage"
+echo ">> copying AppImage to dist/"
+cp "$ROOT/cmd/itgray-electron/dist-installer/$APPIMAGE" "$OUT/"
+chmod +x "$OUT/$APPIMAGE"
+ls -la "$OUT/$APPIMAGE"
