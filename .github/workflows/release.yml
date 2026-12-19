@@ -52,14 +52,26 @@ jobs:
         run: |
           npm --prefix cmd/itgray-electron ci
           npm --prefix cmd/itgray-electron/frontend ci
-      - name: stamp package.json version (electron-builder artifact names)
-        run: npm --prefix cmd/itgray-electron version --no-git-tag-version --allow-same-version "${{ steps.ver.outputs.version }}"
       - name: build linux (binaries + AppImage)
-        run: VERSION="v${{ steps.ver.outputs.version }}" bash scripts/build-linux.sh
+        env:
+          VERSION: v${{ steps.ver.outputs.version }}
+        run: bash scripts/build-linux.sh
       - name: assemble linux tarball
-        run: bash scripts/make-linux-tarball.sh "${{ steps.ver.outputs.version }}"
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/make-linux-tarball.sh "$VERSION"
       - name: build windows (binaries + NSIS installer)
-        run: VERSION="v${{ steps.ver.outputs.version }}" bash scripts/build-windows.sh
+        env:
+          VERSION: v${{ steps.ver.outputs.version }}
+        run: bash scripts/build-windows.sh
+      - name: verify clean bridge revisions
+        run: |
+          for bridge in cmd/itgray-electron/dist-bridge/itgray-bridge{,.exe}; do
+            echo "$bridge"
+            metadata=$(go version -m "$bridge")
+            grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA" <<< "$metadata"
+            grep -Fx $'\tbuild\tvcs.modified=false' <<< "$metadata"
+          done
       - name: collect artifacts + checksums
         run: |
           mkdir -p out

@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
+package_version="${VERSION:-}"
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 LDFLAGS="-s -w -X main.Version=$VERSION"
 
@@ -74,15 +75,13 @@ ls -la "$OUT"
 
 # ----- Electron NSIS installer -----
 echo ">> cross-compiling itgray-bridge for Windows"
-# Pass VERSION through — see the note in build-linux.sh: otherwise the bridge
-# derives its own dirty describe string and ships "<tag>+dirty".
 ( cd "$ROOT/cmd/itgray-electron" && APP_VERSION="$VERSION" npm run build:bridge:win )
 
 echo ">> building Electron bundle (main + preload + frontend)"
 ( cd "$ROOT/cmd/itgray-electron" && npm run build:main && npm run build:preload && npm run build:frontend )
 
 echo ">> running electron-builder for Windows NSIS"
-( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --win )
+( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --win ${package_version:+--config.extraMetadata.version="${package_version#v}"} )
 
 INSTALLER=$(ls "$ROOT/cmd/itgray-electron/dist-installer/ITGRay-Setup-"*.exe 2>/dev/null | head -1)
 if [[ -n "$INSTALLER" && -f "$INSTALLER" ]]; then

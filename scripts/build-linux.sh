@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
+package_version="${VERSION:-}"
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 LDFLAGS="-s -w -X main.Version=$VERSION"
 
@@ -22,6 +23,11 @@ SINGBOX_TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme
 SINGBOX_VERSION="$(cd "$ROOT" && go list -m -f '{{.Version}}' github.com/sagernet/sing-box)"
 SINGBOX_LDFLAGS="-s -w -buildid= -X 'github.com/sagernet/sing-box/constant.Version=${SINGBOX_VERSION#v}' -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0"
 
+(
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cp "$ROOT/go.mod" "$ROOT/go.sum" "$work/"
+cd "$work"
 echo ">> building sing-box (tags=$SINGBOX_TAGS)"
 GOOS=linux GOARCH=amd64 go build -mod=mod -trimpath \
     -ldflags "$SINGBOX_LDFLAGS" \
@@ -34,23 +40,20 @@ GOOS=linux GOARCH=amd64 go build -mod=mod -trimpath \
     -ldflags "-s -w -buildid=" \
     -o "$OUT/xray" \
     github.com/xtls/xray-core/main
+)
 
 echo "==> dist/ (linux artifacts)"
 ls -la "$OUT" | grep -vE '\.exe|\.dll' || true
 
 # ----- Electron AppImage -----
 echo ">> building itgray-bridge for Linux (Electron bundle)"
-# Pass VERSION through: without it build-bridge.mjs falls back to its own
-# `git describe --dirty`, and a release build is dirty by construction — the
-# workflow stamps package.json before building — so the bridge reported
-# "<tag>+dirty" in the About panel.
 ( cd "$ROOT/cmd/itgray-electron" && APP_VERSION="$VERSION" npm run build:bridge:linux )
 
 echo ">> building Electron bundle (main + preload + frontend)"
 ( cd "$ROOT/cmd/itgray-electron" && npm run build:main && npm run build:preload && npm run build:frontend )
 
 echo ">> running electron-builder for Linux AppImage"
-( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --linux )
+( cd "$ROOT/cmd/itgray-electron" && npx electron-builder --linux ${package_version:+--config.extraMetadata.version="${package_version#v}"} )
 
 APPIMAGE=$(ls "$ROOT/cmd/itgray-electron/dist-installer/ITGRay-"*.AppImage 2>/dev/null | head -1)
 if [[ -n "$APPIMAGE" && -f "$APPIMAGE" ]]; then
